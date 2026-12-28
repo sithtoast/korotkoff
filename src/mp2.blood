@@ -1,0 +1,169 @@
+/// MP2 (MPEG-1 and 2, layer II), as European TV and Video CDs have it: from a film, or a file of its own.
+namespace korotkoff.mp2
+
+priv const SAMPLES: u64 = korotkoff.mp3.LAYER2
+
+/// Whether `p` starts with a whole frame.
+pub fn is_frame(p: [u8]) -> bool {
+    match korotkoff.mp3.layer2_header(p, 0) { .Some(h) => h.layer2_size() <= p.len(), .None => false }
+}
+
+/// Decodes a frame and adds its sound to `out` with as many channels as `format` has. Answers whether it was fine.
+/// Otherwise it's silent for as long.
+priv fn add(mut core: korotkoff.mp3.Layer2, mut block: Vec<f32>, first: korotkoff.mp3.Header, p: [u8], mut out: Vec<f32>) -> bool {
+    let channels = first.channels()
+    let h = korotkoff.mp3.layer2_header(p, 0) ?? first
+    let n = h.channels()
+    if block.len() < SAMPLES * 2 { block = std.Vec.filled(SAMPLES * 2, 0.0f32) }
+    let good = if first.fits(h) { core.decode(p, mut block[0..SAMPLES * n]) } else { core.reset(); std.slice.fill(mut block, 0.0f32); false }
+    if n == channels { for x in block[0..SAMPLES * n] { out.push(x) } }
+    else if n == 1 { for x in block[0..SAMPLES] { out.push(x); out.push(x) } }
+    else { for i in 0..SAMPLES { out.push((block[i * 2] + block[i * 2 + 1]) * 0.5) } }
+    good
+}
+
+/// MP2 that comes in packets, as in a film. Each has a frame, or several.
+pub struct Packets {
+    pub info: korotkoff.pcm.Info,
+    priv first: korotkoff.mp3.Header,
+    priv core: korotkoff.mp3.Layer2,
+    priv block: Vec<f32> = [],
+    /// Frames that were damaged.
+    pub bad: u64 = 0,
+}
+
+pub fn packets(p: [u8]) -> Packets fails { korotkoff.pcm.Error } {
+    let .Some(first) = korotkoff.mp3.layer2_header(p, 0) else { fail korotkoff.pcm.Error { why: "its sound is damaged" } }
+    let format = korotkoff.pcm.Format { rate: first.rate(), channels: first.channels().to_u32() }
+    Packets { info: korotkoff.pcm.Info { kind: "MP2", format, kbps: first.layer2_kbps() }, first, core: korotkoff.mp3.layer2() }
+}
+
+/// Decodes a packet and adds its sound to `out`. Answers how much that is.
+pub fn Packets.feed(mut m: Packets, p: [u8], mut out: Vec<f32>) -> u64 {
+    let at: u64 = 0
+    let n: u64 = 0
+    loop {
+        if !add(mut m.core, mut m.block, m.first, p[at..], mut out) { m.bad += 1 }
+        n += SAMPLES
+        let .Some(h) = korotkoff.mp3.layer2_header(p, at) else { break }
+        at += h.layer2_size()
+        if at >= p.len() || !is_frame(p[at..]) { break }
+    }
+    n
+}
+
+/// Forgets what came before, after a jump.
+pub fn Packets.cut(mut m: Packets) { m.core.reset() }
+
+/// A file of MP2.
+pub struct Decoder {
+    pub info: korotkoff.pcm.Info,
+    /// Where every frame starts.
+    priv frames: Vec<u32>,
+    priv first: korotkoff.mp3.Header,
+    priv core: korotkoff.mp3.Layer2,
+    priv block: Vec<f32> = [],
+    priv sound: Vec<f32> = [],
+    /// The next frame to decode, and how many samples to leave out first.
+    priv index: u64 = 0,
+    priv skip: u64 = 0,
+    /// The next frame of sound to give.
+    pub pos: u64 = 0,
+    /// Places where the frames broke off, and frames that couldn't be decoded.
+    pub bad: u64 = 0,
+}
+
+/// How many frames in a row start at `at`, looking no further than `most`. A file that ends just after one counts as `most`.
+priv fn run(d: [u8], at: u64, first: korotkoff.mp3.Header, most: u64) -> u64 {
+    let i = at
+    for n in 0..most {
+        if n > 0 && i == d.len() { return most }
+        let .Some(h) = korotkoff.mp3.layer2_header(d, i) else { return n }
+        if !first.fits(h) || h.layer2_size() > d.len() - i { return n }
+        i += h.layer2_size()
+    }
+    most
+}
+
+/// Where the sound can begin, after tags, and where it ends.
+priv fn span(file: [u8]) -> (u64, u64) {
+    let start: u64 = 0
+    while start < file.len() {
+        let len = korotkoff.tags.id3v2_len(file[start..])
+        if len == 0 { break }
+        start += len
+    }
+    let end = if korotkoff.tags.has_id3v1(file) { file.len() - 128 } else { file.len() }
+    (std.num.min(start, end), end)
+}
+
+/// Whether a file starts with MP2, apart from tags.
+pub fn is_mp2(file: [u8]) -> bool {
+    let (start, end) = span(file)
+    match korotkoff.mp3.layer2_header(file[..end], start) { .Some(h) => run(file[..end], start, h, 4) == 4, .None => false }
+}
+
+/// Fails with an empty reason if this isn't MP2 at all.
+pub fn open(file: [u8]) -> Decoder fails { korotkoff.pcm.Error } {
+    let info = korotkoff.pcm.Info { kind: "MP2", format: korotkoff.pcm.Format { rate: 0, channels: 0 } }
+    korotkoff.tags.read_id3v2(file, mut info)
+    korotkoff.tags.read_id3v1(file, mut info)
+    let (start, end) = span(file)
+    let d = file[..end]
+    let at = start
+    let first = loop {
+        if at + 4 > d.len() { fail korotkoff.pcm.Error { why: "" } }
+        if korotkoff.mp3.layer2_header(d, at) is .Some(h) && run(d, at, h, 4) == 4 { break h }
+        at += 1
+    }
+    let frames: Vec<u32> = []
+    let bad: u64 = 0
+    let bytes: u64 = 0
+    while at + 4 <= d.len() {
+        if run(d, at, first, 1) == 1 {
+            let size = (korotkoff.mp3.layer2_header(d, at) ?? first).layer2_size()
+            frames.push(at.to_u32())
+            at += size
+            bytes += size
+            continue
+        }
+        // Not where a frame should be: look for the next place two follow each other.
+        let from = at
+        at += 1
+        while at + 4 <= d.len() && run(d, at, first, 2) < 2 { at += 1 }
+        // A little that isn't sound at the end is only another kind of tag, or a frame that was cut off.
+        if at + 4 <= d.len() || at - from > 65536 { bad += 1 }
+    }
+    info.format = korotkoff.pcm.Format { rate: first.rate(), channels: first.channels().to_u32() }
+    info.frames = frames.len() * SAMPLES
+    info.kbps = (bytes.to_f64() * 8.0 * info.format.rate.to_f64() / info.frames.to_f64() / 1000.0 + 0.5).to_u32()
+    Decoder { info, frames, first, core: korotkoff.mp3.layer2(), bad }
+}
+
+/// Adds the next frame to `out`. Answers how much sound that is, 0 at the end.
+pub fn Decoder.next(mut m: Decoder, d: [u8], mut out: Vec<f32>) -> u64 {
+    let channels = m.first.channels()
+    while m.index < m.frames.len() {
+        let at = m.frames[m.index].to_u64()
+        m.index += 1
+        m.sound.clear()
+        if !add(mut m.core, mut m.block, m.first, d[at..], mut m.sound) { m.bad += 1 }
+        let skip = std.num.min(m.skip, SAMPLES)
+        m.skip -= skip
+        if skip == SAMPLES { continue }
+        for x in m.sound[skip * channels..] { out.push(x) }
+        m.pos += SAMPLES - skip
+        return SAMPLES - skip
+    }
+    0
+}
+
+/// Moves to `frame` exactly: the next sound given starts there.
+pub fn Decoder.seek(mut m: Decoder, frame: u64) {
+    m.pos = std.num.min(frame, m.info.frames)
+    m.core.reset()
+    // The filters need the frame before.
+    m.index = m.pos / SAMPLES
+    if m.index > 0 { m.index -= 1 }
+    m.skip = m.pos - m.index * SAMPLES
+}

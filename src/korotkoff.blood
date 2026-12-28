@@ -1,0 +1,82 @@
+namespace korotkoff
+
+/// A file of sound that's being decoded: MP2, MP3, FLAC, WAV, or Vorbis, Opus or FLAC in Ogg.
+///
+/// For sound out of a film, go to the decoders themselves, such as `korotkoff.ac3`. They take one packet at a time.
+pub struct Song {
+    /// What the file says about itself, and how long it is.
+    pub info: korotkoff.pcm.Info,
+    priv data: Vec<u8>,
+    priv d: Decoder,
+}
+
+priv enum Decoder {
+    Wav { d: korotkoff.wav.Decoder },
+    Flac { d: korotkoff.flac.Decoder },
+    Mp2 { d: korotkoff.mp2.Decoder },
+    Mp3 { d: korotkoff.mp3.Decoder },
+    Vorbis { d: korotkoff.vorbis.Decoder },
+    Opus { d: korotkoff.opus.File },
+    /// While one of the others is at work.
+    Away,
+}
+
+/// Finds out what a file is by what's in it, and gets ready to decode it.
+pub fn open(move data: Vec<u8>) -> Song fails { korotkoff.pcm.Error } {
+    // Some programs put a tag for MP3 in front of FLAC.
+    let skip = korotkoff.tags.id3v2_len(data)
+    if skip > 0 && korotkoff.flac.is_flac(data[skip..]) { data = data[skip..].to_vec() }
+    if korotkoff.ogg.is_ogg(data) {
+        let body = korotkoff.ogg.read(data)?
+        if !body.packets.is_empty() && korotkoff.ogg.is_flac(body.data) {
+            // After its first nine bytes, FLAC in Ogg is FLAC as it would be on its own.
+            data = body.data[9..].to_vec()
+        } else {
+            data = body.data.clone()
+            if !body.packets.is_empty() && korotkoff.opus.is_head(body.data[..body.packets[0].len.to_u64()]) {
+                let d = korotkoff.opus.open(body)?
+                return Song { info: d.info.clone(), data, d: .Opus { d } }
+            }
+            let d = korotkoff.vorbis.open(body)?
+            return Song { info: d.info.clone(), data, d: .Vorbis { d } }
+        }
+    }
+    if korotkoff.wav.is_wav(data) { let d = korotkoff.wav.open(data)?; return Song { info: d.info.clone(), data, d: .Wav { d } } }
+    if korotkoff.flac.is_flac(data) { let d = korotkoff.flac.open(data)?; return Song { info: d.info.clone(), data, d: .Flac { d } } }
+    if korotkoff.mp2.is_mp2(data) { let d = korotkoff.mp2.open(data)?; return Song { info: d.info.clone(), data, d: .Mp2 { d } } }
+    let d = try { korotkoff.mp3.open(data)? } catch {
+        korotkoff.pcm.Error { why } => fail korotkoff.pcm.Error { why: if why.is_empty() { "it isn't a kind of sound that's known here" } else { why } },
+    }
+    Song { info: d.info.clone(), data, d: .Mp3 { d } }
+}
+
+/// Adds the next piece of sound to `out`, with the channels in turn. Answers its length in frames, 0 at the end.
+pub fn Song.next(mut s: Song, mut out: Vec<f32>) -> u64 {
+    let n: u64 = 0
+    match move std.mem.replace(mut s.d, .Away) {
+        .Wav { d } => { n = d.next(s.data, mut out); s.d = .Wav { d } },
+        .Flac { d } => { n = d.next(s.data, mut out); s.d = .Flac { d } },
+        .Mp2 { d } => { n = d.next(s.data, mut out); s.d = .Mp2 { d } },
+        .Mp3 { d } => { n = d.next(s.data, mut out); s.d = .Mp3 { d } },
+        .Vorbis { d } => { n = d.next(s.data, mut out); s.d = .Vorbis { d } },
+        .Opus { d } => { n = d.next(s.data, mut out); s.d = .Opus { d } },
+        .Away => (),
+    }
+    n
+}
+
+/// Moves to `frame`, or to the end if that's sooner.
+pub fn Song.seek(mut s: Song, frame: u64) {
+    match move std.mem.replace(mut s.d, .Away) {
+        .Wav { d } => { d.seek(frame); s.d = .Wav { d } },
+        .Flac { d } => { d.seek(s.data, frame); s.d = .Flac { d } },
+        .Mp2 { d } => { d.seek(frame); s.d = .Mp2 { d } },
+        .Mp3 { d } => { d.seek(s.data, frame); s.d = .Mp3 { d } },
+        .Vorbis { d } => { d.seek(frame); s.d = .Vorbis { d } },
+        .Opus { d } => { d.seek(frame); s.d = .Opus { d } },
+        .Away => (),
+    }
+}
+
+/// How many damaged pieces have been left out so far.
+pub fn Song.bad(s: Song) -> u64 { match s.d { .Wav { .. } => 0, .Flac { d } => d.bad, .Mp2 { d } => d.bad, .Mp3 { d } => d.bad, .Vorbis { d } => d.bad, .Opus { d } => d.bad, .Away => 0 } }

@@ -1,0 +1,7 @@
+/// `korotkoff.examples`: a program that uses `korotkoff` as any other would.
+Package {
+    name: "korotkoff.examples"
+    entry: "korotkoff.examples.decode.main"
+    caps: [.Env, .Fs, .Stdio]
+    deps: [Dep { name: "korotkoff" }]
+}

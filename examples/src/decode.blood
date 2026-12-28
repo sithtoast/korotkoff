@@ -1,0 +1,37 @@
+/// Decodes a file of sound into a WAV file of 32-bit floats. It takes MP2, MP3, FLAC, WAV, and Vorbis, Opus or FLAC in Ogg.
+///
+///   decode IN OUT.wav
+namespace korotkoff.examples.decode
+
+fn run(from: str, to: str) needs { std.sys.Fs, std.sys.Stdio } fails { korotkoff.pcm.Error, std.sys.IoError } {
+    let s = korotkoff.open(std.sys.Fs.read(from)?)?
+    let sound: Vec<f32> = []
+    while s.next(mut sound) > 0 {}
+    let (rate, channels, size) = (s.info.format.rate, s.info.format.channels, sound.len() * 4)
+    if size > 0xffff_ffff - 36 { fail korotkoff.pcm.Error { why: "it has more sound than the 4 GB that a WAV file can hold" } }
+    let out = std.bytes.Bytes.with_capacity(44 + size)
+    out.push_str("RIFF")
+    out.push_u32_le((size + 36).to_u32())
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(3)
+    out.push_u16_le(channels.to_u16())
+    out.push_u32_le(rate)
+    out.push_u32_le(rate * channels * 4)
+    out.push_u16_le((channels * 4).to_u16())
+    out.push_u16_le(32)
+    out.push_str("data")
+    out.push_u32_le(size.to_u32())
+    for x in sound { out.push_u32_le(x.to_bits()) }
+    std.sys.Fs.write_atomic(to, out)?
+    std.sys.Stdio.write_out("${s.info.kind}, $rate Hz, $channels channels, ${s.bad()} damaged\n")?
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() != 2 { std.sys.Stdio.eprintln("usage: decode IN OUT.wav"); return 2 }
+    try { run(args[0], args[1])?; 0 } catch {
+        korotkoff.pcm.Error { why } => { std.sys.Stdio.eprintln("it can't be decoded: $why"); 1 },
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("a file can't be read or written"); 1 },
+    }
+}
