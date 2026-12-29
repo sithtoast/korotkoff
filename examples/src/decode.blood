@@ -1,13 +1,45 @@
 /// Decodes a file of sound into a WAV file of 32-bit floats. It takes MP2, MP3, FLAC, WAV, and Vorbis, Opus or FLAC in Ogg.
+/// AAC as radio stations send it (`.aac`) goes packet by packet, as sound from a film would.
 ///
 ///   decode IN OUT.wav
 namespace korotkoff.examples.decode
 
-fn run(from: str, to: str) needs { std.sys.Fs, std.sys.Stdio } fails { korotkoff.pcm.Error, std.sys.IoError } {
-    let s = korotkoff.open(std.sys.Fs.read(from)?)?
-    let sound: Vec<f32> = []
+/// The packets of AAC in a file: where each starts and ends. Before each is a header of 7 bytes, or 9 with a checksum.
+fn packets(d: [u8]) -> Vec<(u64, u64)> {
+    let all: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while at + 9 < d.len() && d[at] == 0xff && d[at + 1] & 0xf6 == 0xf0 {
+        let head: u64 = if d[at + 1] & 1 == 1 { 7 } else { 9 }
+        let size: u64 = (d[at + 3] & 3).to_u64() << 11 | d[at + 4].to_u64() << 3 | d[at + 5].to_u64() >> 5
+        if size <= head || at + size > d.len() { break }
+        all.push((at + head, at + size))
+        at += size
+    }
+    all
+}
+
+fn aac(d: [u8], all: Vec<(u64, u64)>, mut sound: Vec<f32>) -> (korotkoff.pcm.Info, u64) fails { korotkoff.pcm.Error } {
+    // The header has what a setup has: the kind, the rate and the channels.
+    let (kind, rate, channels) = ((d[2] >> 6) + 1, d[2] >> 2 & 15, (d[2] & 1) << 2 | d[3] >> 6)
+    let s = korotkoff.aac.decoder([kind << 3 | rate >> 1, (rate & 1) << 7 | channels << 3])?
+    // Only the packets tell of high tones.
+    for (from, to) in all { if s.look(d[from..to]) { break } }
+    for (from, to) in all { let _ = s.feed(d[from..to], mut sound) }
+    (s.info.clone(), s.bad)
+}
+
+fn any(move d: Vec<u8>, mut sound: Vec<f32>) -> (korotkoff.pcm.Info, u64) fails { korotkoff.pcm.Error } {
+    let all: Vec<(u64, u64)> = packets(d)
+    if !all.is_empty() { return aac(d, all, mut sound)? }
+    let s = korotkoff.open(move d)?
     while s.next(mut sound) > 0 {}
-    let (rate, channels, size) = (s.info.format.rate, s.info.format.channels, sound.len() * 4)
+    (s.info.clone(), s.bad())
+}
+
+fn run(from: str, to: str) needs { std.sys.Fs, std.sys.Stdio } fails { korotkoff.pcm.Error, std.sys.IoError } {
+    let sound: Vec<f32> = []
+    let (info, bad) = any(std.sys.Fs.read(from)?, mut sound)?
+    let (rate, channels, size) = (info.format.rate, info.format.channels, sound.len() * 4)
     if size > 0xffff_ffff - 36 { fail korotkoff.pcm.Error { why: "it has more sound than the 4 GB that a WAV file can hold" } }
     let out = std.bytes.Bytes.with_capacity(44 + size)
     out.push_str("RIFF")
@@ -24,7 +56,7 @@ fn run(from: str, to: str) needs { std.sys.Fs, std.sys.Stdio } fails { korotkoff
     out.push_u32_le(size.to_u32())
     for x in sound { out.push_u32_le(x.to_bits()) }
     std.sys.Fs.write_atomic(to, out)?
-    std.sys.Stdio.write_out("${s.info.kind}, $rate Hz, $channels channels, ${s.bad()} damaged\n")?
+    std.sys.Stdio.write_out("${info.kind}, $rate Hz, $channels channels, $bad damaged\n")?
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {

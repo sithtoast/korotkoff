@@ -1,10 +1,11 @@
 /// AAC sound: the plain kind (Low Complexity), which nearly everything uses.
 ///
 /// The kinds made for few bits a second (HE-AAC) have the same thing inside, with half the sample rate,
-/// and tell how to make up the high tones that are missing. This plays what's inside.
+/// and tell how to make up the high tones that are missing: see `korotkoff.sbr`. With even fewer bits,
+/// there's one channel that both sides are made from: see `korotkoff.sides`.
 namespace korotkoff.aac
 
-/// Frames in a packet.
+/// Frames in a packet, before high tones make them twice as many.
 pub const FRAMES: u64 = 1024
 /// The most channels there can be.
 priv const CHANNELS: u64 = 8
@@ -74,9 +75,17 @@ pub struct Decoder {
     pub info: korotkoff.pcm.Info,
     /// Packets that were damaged.
     pub bad: u64 = 0,
-    /// It's of a kind whose high tones are missing here.
+    /// It has high tones that are missing here, as nothing said so before the sound began: see `look`.
     pub dull: bool = false,
     priv rate: u64 = 0,
+    /// The sample rate of what's inside, and whether to make the high tones, and both sides from one channel.
+    priv inside: u32 = 0,
+    priv high: bool = false,
+    priv sides: bool = false,
+    /// What makes the high tones of each element, and which of them each channel came in, and as which half.
+    priv makers: Vec<korotkoff.sbr.Maker> = [],
+    priv from: [(u64, u64); 8],
+    priv last: Option<u64> = .None,
     priv elements: Vec<Element> = [],
     /// Whether the elements go by their numbers, or by the order they come in.
     priv tagged: bool = false,
@@ -99,6 +108,9 @@ pub struct Decoder {
     priv block: Vec<f32> = std.Vec.filled(2048, 0.0f32),
     priv one: Vec<f32> = std.Vec.filled(1024, 0.0f32),
     priv out: Vec<f32> = [],
+    /// A channel with its high tones, and the other side made from it.
+    priv up: Vec<f32> = [],
+    priv other: Vec<f32> = [],
 }
 
 priv struct Broken {}
@@ -143,16 +155,16 @@ priv fn book(n: u64) -> Book {
 pub fn decoder(setup: [u8]) -> Decoder fails { korotkoff.pcm.Error } {
     let broken: korotkoff.pcm.Error = korotkoff.pcm.Error { why: "its sound is damaged" }
     if setup.len() < 2 { fail broken }
-    let d: Decoder = Decoder { names: [(9, 0, 0); 8], info: korotkoff.pcm.Info { kind: "AAC", format: korotkoff.pcm.Format { rate: 0, channels: 0 } } }
+    let d: Decoder = Decoder { names: [(9, 0, 0); 8], from: [(0, 0); 8], info: korotkoff.pcm.Info { kind: "AAC", format: korotkoff.pcm.Format { rate: 0, channels: 0 } } }
     d.load(setup)
     let kind: u32 = d.kind()
     let (rate, own) = d.rate()
     let channels: u32 = d.take(4)
-    if kind == 5 || kind == 29 {
+    let (high, sides, full) = (kind == 5 || kind == 29, kind == 29, rate)
+    if high {
         // The rate with the high tones, and then the kind that's inside.
-        let _ = d.rate()
+        full = d.rate().0
         kind = d.kind()
-        d.dull = true
     }
     if kind != 2 {
         let name: str = match kind { 1 => "AAC Main", 3 => "AAC SSR", 4 => "AAC LTP", 23 => "AAC-LD", 39 => "AAC-ELD", 42 => "xHE-AAC", _ => "a rare kind of AAC" }
@@ -169,7 +181,10 @@ pub fn decoder(setup: [u8]) -> Decoder fails { korotkoff.pcm.Error } {
         try { count = d.program()? } catch { Broken {} => fail broken }
     } else { count = d.usual(channels) }
     // The same can also be said at the end, for players that know of it.
-    if !d.dull && d.at + 17 <= setup.len() * 8 && d.take(11) == 0x2b7 && d.kind() == 5 { d.dull = d.take(1) == 1 }
+    if !high && d.at + 16 <= setup.len() * 8 && d.take(11) == 0x2b7 && d.kind() == 5 {
+        high = d.take(1) == 1
+        if high { full = d.rate().0; sides = d.at + 12 <= setup.len() * 8 && d.take(11) == 0x548 && d.take(1) == 1 }
+    }
     if count == 0 || d.at > setup.len() * 8 { fail broken }
     if count > CHANNELS { fail korotkoff.pcm.Error { why: "its sound has $count channels, and up to 8 are supported" } }
     d.info.format = korotkoff.pcm.check(korotkoff.pcm.Format { rate, channels: count.to_u32() })?
@@ -177,8 +192,53 @@ pub fn decoder(setup: [u8]) -> Decoder fails { korotkoff.pcm.Error } {
     for i in 0..4 { d.gains.push(std.f64.pow(2.0, i.to_f64() / 4.0).to_f32()) }
     for i in 0..8192 { d.powers.push(std.f64.pow(i.to_f64(), 4.0 / 3.0).to_f32()) }
     for _ in 0..count { d.channels.push(Channel {}) }
+    d.inside = rate
+    // Some say it's there but give the rate that's inside.
+    if high { d.raise(sides, full) }
     d
 }
+
+/// Gets ready to make high tones, for sound with the rate `full`.
+priv fn Decoder.raise(mut d: Decoder, sides: bool, full: u32) {
+    if d.inside > 96000 || d.inside < 7000 { return }
+    d.high = true
+    d.sides = sides && d.channels.len() == 1
+    let same: bool = full == d.inside
+    d.info.format.rate = if same { d.inside } else { d.inside * 2 }
+    if d.sides { d.info.format.channels = 2 }
+    d.info.kind = if d.sides { "HE-AAC v2" } else { "HE-AAC" }
+    d.makers.clear()
+    for e in d.elements { d.makers.push(korotkoff.sbr.maker(d.inside, if e.kind == 1 { 2 } else { 1 }, same)) }
+    for c in 0..d.channels.len() {
+        let found: bool = false
+        for i in 0..d.elements.len() {
+            let to: [u64; 2] = d.elements[i].to
+            if !found && (to[0] == c || to[1] == c) { d.from[c] = (i, if to[0] == c { 0 } else { 1 }); found = true }
+        }
+    }
+}
+
+/// Finds out from a packet what the setup may not have said: whether there are high tones, and two sides made from one channel.
+/// That changes `info`, so it's for before any sound is decoded. Answers whether the packet was enough to tell.
+pub fn Decoder.look(mut d: Decoder, p: [u8]) -> bool {
+    let (format, kind, was, sides, seed) = (d.info.format, d.info.kind.clone(), d.high, d.sides, d.seed)
+    d.dull = false
+    if !was { d.raise(false, 0) }
+    d.load(p)
+    d.clear()
+    let good: bool = try { let _ = d.packet()?; !d.over() } catch { Broken {} => false }
+    let (any, known, two) = (false, false, false)
+    for m in d.makers { any = any || m.seen; known = known || m.known; two = two || m.two.seen }
+    d.clear()
+    if good && any && two && !sides && d.channels.len() == 1 { d.raise(true, if was { format.rate } else { 0 }) }
+    else if !was && !(good && any) { d.high = false; d.makers.clear(); d.info.format = format; d.info.kind = kind }
+    d.cut()
+    d.seed = seed
+    good && (known || !any && !was)
+}
+
+/// How many frames a packet gives.
+pub fn Decoder.frames(d: Decoder) -> u64 { if d.high && d.info.format.rate != d.inside { FRAMES * 2 } else { FRAMES } }
 
 priv fn Decoder.load(mut d: Decoder, p: [u8]) {
     d.data.clear()
@@ -286,7 +346,11 @@ priv fn Decoder.program(mut d: Decoder) -> u64 fails { Broken } {
 }
 
 /// Forgets what came before, to go on from somewhere else.
-pub fn Decoder.cut(mut d: Decoder) { for c in mut d.channels { std.slice.fill(mut c.rest, 0.0); c.steep = false }; d.shared.clear() }
+pub fn Decoder.cut(mut d: Decoder) {
+    for c in mut d.channels { std.slice.fill(mut c.rest, 0.0); c.steep = false }
+    d.shared.clear()
+    for m in mut d.makers { m.cut() }
+}
 
 /// Decodes a packet and adds its sound to `out`. Answers how many frames that is.
 pub fn Decoder.feed(mut d: Decoder, p: [u8], mut out: Vec<f32>) -> u64 {
@@ -298,7 +362,7 @@ pub fn Decoder.feed(mut d: Decoder, p: [u8], mut out: Vec<f32>) -> u64 {
     let given: u32 = 0
     try { given = d.packet()? } catch { Broken {} => good = false }
     // Better a gap than a bang.
-    if !good || d.over() { d.bad += 1; d.clear() }
+    if !good || d.over() { d.bad += 1; d.clear(); for m in mut d.makers { m.lose() } }
     for i in 0..d.shared.len() {
         if !d.shared[i].used { continue }
         let s: Shared = std.mem.replace(mut d.shared[i], Shared {})
@@ -306,7 +370,8 @@ pub fn Decoder.feed(mut d: Decoder, p: [u8], mut out: Vec<f32>) -> u64 {
         if s.stage == 3 { d.sound(mut s.c); s.sound = d.one.clone() }
         d.shared[i] = s
     }
-    if d.out.len() != FRAMES * count { d.out = std.Vec.filled(FRAMES * count, 0.0f32) }
+    let (frames, wide) = (d.frames(), d.info.format.channels.to_u64())
+    if d.out.len() != frames * wide { d.out = std.Vec.filled(frames * wide, 0.0f32) }
     for i in 0..count {
         let c: Channel = std.mem.replace(mut d.channels[i], Channel {})
         d.mix(i, 0, mut c.lines)
@@ -316,13 +381,22 @@ pub fn Decoder.feed(mut d: Decoder, p: [u8], mut out: Vec<f32>) -> u64 {
         d.channels[i] = c
         let one: Vec<f32> = std.mem.replace(mut d.one, [])
         d.mix(i, 3, mut one)
-        for k in 0..FRAMES { d.out[k * count + i] = one[k] }
+        if d.high {
+            let (e, half) = d.from[i]
+            if d.sides {
+                d.makers[e].both(one, mut d.up, mut d.other)
+                for k in 0..frames { d.out[k * 2] = d.up[k]; d.out[k * 2 + 1] = d.other[k] }
+            } else {
+                d.makers[e].make(half, one, mut d.up)
+                for k in 0..frames { d.out[k * count + i] = d.up[k] }
+            }
+        } else { for k in 0..FRAMES { d.out[k * count + i] = one[k] } }
         d.one = one
     }
     // One channel where two were promised is for both.
-    if count == 2 && given == 1 && !d.tagged { for i in 0..FRAMES { d.out[2 * i + 1] = d.out[2 * i] } }
+    if count == 2 && given == 1 && !d.tagged { for i in 0..frames { d.out[2 * i + 1] = d.out[2 * i] } }
     for x in d.out { out.push(x) }
-    FRAMES
+    frames
 }
 
 /// Has nothing in any channel.
@@ -330,6 +404,9 @@ priv fn Decoder.clear(mut d: Decoder) {
     for c in mut d.channels { std.slice.fill(mut c.lines, 0.0); c.filters.clear(); c.layout = Layout { steep: c.steep } }
     for s in mut d.shared { s.used = false }
     d.names = [(9, 0, 0); 8]
+    d.last = .None
+    // What a packet doesn't say stays out of it.
+    for m in mut d.makers { m.lose() }
 }
 
 /// Mixes into channel `n` what's shared with it at this stage.
@@ -422,10 +499,17 @@ priv fn Decoder.packet(mut d: Decoder) -> u32 fails { Broken } {
             // Filling, which can also be how to make high tones.
             let n: u32 = d.take(4)
             if n == 15 { n = 14 + d.take(8) }
-            d.at += n.to_u64() * 8
+            let end: u64 = d.at + n.to_u64() * 8
+            let what: u32 = d.peek() >> 28
+            if n > 0 && (what == 13 || what == 14) {
+                if !d.high { d.dull = true }
+                else if d.last is .Some(e) && end <= (d.data.len() - 16) * 8 { d.makers[e].read(d.data, d.at + 4, end, what == 14); d.last = .None }
+            }
+            d.at = end
             continue
         }
         let tag: u8 = d.take(4).to_u8()
+        d.last = .None
         match kind {
             4 => {
                 let whole: bool = d.take(1) == 1
@@ -440,7 +524,14 @@ priv fn Decoder.packet(mut d: Decoder) -> u32 fails { Broken } {
                 let name: u8 = if d.tagged { tag } else { seen[kind.to_u64()] }
                 seen[kind.to_u64()] += 1
                 let to: Option<[u64; 2]> = .None
-                for e in d.elements { if e.kind == kind.to_u8() && e.tag == name && to.is_none() { to = .Some(e.to) } }
+                for i in 0..d.elements.len() {
+                    let e: Element = d.elements[i]
+                    if e.kind != kind.to_u8() || e.tag != name || to.is_some() { continue }
+                    to = .Some(e.to)
+                    d.last = .Some(i)
+                    d.from[e.to[0]] = (i, 0)
+                    if kind == 1 { d.from[e.to[1]] = (i, 1) }
+                }
                 // One that nobody told of still has to be read.
                 let spare: [Channel; 2] = [Channel {}, Channel {}]
                 let (a, b) = match to { .Some(t) => (t[0], t[1]), .None => (0u64, 1u64) }

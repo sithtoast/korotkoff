@@ -1,6 +1,6 @@
 /// `korotkoff`: decodes sound, in Blood alone. It calls nothing of the system, and needs no permissions.
 Package {
     name: "korotkoff"
-    version: "0.2.0"
+    version: "0.3.0"
     caps: []
 }

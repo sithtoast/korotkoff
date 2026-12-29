@@ -1,0 +1,44 @@
+/// The numbers that sound with two sides made from one needs.
+///
+/// The codes come from libxaac's `ixheaacd_sbr_rom.c`: see THIRD-PARTY.md.
+namespace korotkoff.sides
+
+// The books list their codes in order, from all zeros to all ones. Each is what it stands for, plus the most it can be, times 32, plus how many bits it has.
+
+/// How far to one side, as a change from the time before.
+pub const PLACE_TIME: [u16; 29] = [
+    449, 418, 483, 388, 517, 358, 551, 328, 585, 298, 619, 268, 653, 686, 239, 721, 209, 755, 19, 51,
+    83, 116, 148, 180, 788, 820, 852, 884, 916,
+]
+
+/// How far to one side, as a change from the band below.
+pub const PLACE_BAND: [u16; 29] = [
+    449, 483, 419, 516, 388, 549, 357, 326, 582, 614, 295, 648, 265, 234, 683, 717, 205, 750, 782, 175,
+    815, 144, 113, 17, 49, 81, 849, 882, 914,
+]
+
+/// The same from the time before, in finer steps.
+pub const PLACE_TIME_FINE: [u16; 61] = [
+    994, 839, 1095, 870, 1062, 1128, 777, 1161, 1259, 1324, 303, 335, 1551, 1583, 557, 746, 1194, 1389, 367, 399,
+    144, 1808, 80, 112, 1904, 1936, 1840, 1872, 16, 48, 176, 1776, 208, 1744, 431, 494, 652, 1292, 715, 1227,
+    1454, 1519, 240, 1712, 589, 1357, 526, 1422, 272, 1680, 463, 1487, 1616, 1648, 621, 684, 809, 901, 1029, 931,
+    961,
+]
+
+/// The same from the band below, in finer steps.
+pub const PLACE_BAND_FINE: [u16; 61] = [
+    900, 1028, 931, 995, 869, 1061, 838, 1094, 807, 1127, 776, 1160, 1193, 1291, 620, 1324, 714, 1226, 305, 1649,
+    369, 1585, 432, 1520, 526, 589, 1357, 1422, 401, 1553, 146, 178, 82, 114, 495, 683, 1259, 1455, 274, 1682,
+    210, 242, 1778, 1810, 1714, 1746, 558, 1390, 1906, 1938, 1842, 1874, 18, 50, 338, 1618, 464, 1488, 652, 746,
+    961,
+]
+
+/// How alike both sides are, from the time before.
+pub const LIKE_TIME: [u16; 15] = [
+    225, 258, 195, 292, 165, 326, 135, 360, 105, 394, 75, 428, 45, 14, 462,
+]
+
+/// How alike both sides are, from the band below.
+pub const LIKE_BAND: [u16; 15] = [
+    225, 258, 195, 292, 165, 326, 135, 360, 393, 106, 427, 76, 461, 46, 14,
+]

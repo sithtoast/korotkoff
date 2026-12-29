@@ -1,0 +1,820 @@
+/// The high tones of AAC, for the kinds that are made for few bits a second (HE-AAC): spectral band replication.
+///
+/// What's in the packets has only the low tones, at half the sample rate. The high ones are made from copies of the low ones,
+/// and a few numbers in each packet say how loud those should be, how much noise goes with them, and which tones stick out.
+///
+/// Sound is taken apart into 64 bands, each with a complex number for every 64 samples: 32 slots for a packet.
+namespace korotkoff.sbr
+
+/// Slots in a packet, and those from the packet before that are still needed.
+pub const SLOTS: u64 = 32
+priv const BEFORE: u64 = 8
+priv const ALL: u64 = 40
+/// The most bands that can be made.
+priv const MOST: u64 = 48
+/// Louder than any sound can be, as half powers of two.
+priv const LOUDEST: i32 = 68
+
+/// A book of codes: the short ones by what's next in the packet, and all of them in order.
+pub struct Book { priv quick: Vec<u16> = [], priv order: Vec<(u32, u16)> = [] }
+
+/// `list` has the codes in order, so each begins where the one before it ends.
+pub fn book(list: [u16]) -> Book {
+    let b: Book = Book { quick: std.Vec.filled(512, 0u16) }
+    let at: u64 = 0
+    for what in list {
+        let len: u64 = (what & 31).to_u64()
+        b.order.push((at.to_u32(), what))
+        if len <= 9 { for k in 0..1u64 << (9 - len) { b.quick[(at >> 23) + k] = what } }
+        at += 1u64 << (32 - len)
+    }
+    b
+}
+
+/// What the next code stands for.
+pub fn Book.next(b: Book, d: [u8], mut at: u64) -> i32 {
+    let next: u32 = (korotkoff.bits.peek(d, at) >> 32).to_u32()
+    let what: u16 = b.quick[(next >> 23).to_u64()]
+    if what == 0 {
+        let lo: u64 = 0
+        let hi: u64 = b.order.len()
+        while lo < hi { let mid: u64 = (lo + hi) / 2; if b.order[mid].0 <= next { lo = mid + 1 } else { hi = mid } }
+        what = b.order[lo - 1].1
+    }
+    at += (what & 31).to_u64()
+    (what >> 5).to_i32()
+}
+
+/// What lays out the bands. When it changes, much has to start afresh.
+@derive(Copy, Eq)
+priv struct Range { start: u64 = 0, stop: u64 = 0, skip: u64 = 0, scale: u64 = 2, wide: bool = true, noises: u64 = 2 }
+
+@derive(Copy)
+priv struct Header {
+    rough: bool = false,
+    range: Range = Range {},
+    /// How many limits there are to an octave, and how far each lets bands be raised.
+    limits: u64 = 2,
+    most: u64 = 2,
+    /// Whether bands are measured one by one, and whether loudness changes at once.
+    each: bool = true,
+    sudden: bool = true,
+}
+
+/// Where the bands are, as edges that one ends and the next begins at.
+priv struct Bands {
+    first: u64 = 32,
+    count: u64 = 0,
+    rough: Vec<u64> = [],
+    fine: Vec<u64> = [],
+    noise: Vec<u64> = [],
+    limits: Vec<u64> = [],
+    /// Copies: from which band, and how many.
+    copies: Vec<(u64, u64)> = [],
+}
+
+/// How a packet is divided in time. Times are in pairs of slots.
+@derive(Copy)
+priv struct Grid {
+    parts: u64 = 0,
+    at: [u64; 7] = [0; 7],
+    fine: [bool; 6] = [false; 6],
+    noises: u64 = 0,
+    noise_at: [u64; 3] = [0; 3],
+    /// The part in which something starts suddenly.
+    burst: Option<u64> = .None,
+}
+
+/// One channel.
+priv struct Side {
+    g: Grid = Grid {},
+    /// Of the packet before: when its last part ended, whether that had fine bands, and whether something was starting in what follows it.
+    end: u64 = 16,
+    fine: bool = false,
+    burst: bool = false,
+    rough: bool = false,
+    /// Loudness and noise as they were read, for each part, and those last read.
+    loud: Vec<i32> = std.Vec.filled(288, 0i32),
+    loud_was: [i32; 48] = [0; 48],
+    noise: [i32; 10] = [0; 10],
+    noise_was: [i32; 5] = [0; 5],
+    /// The same as sound has them.
+    power: Vec<f32> = std.Vec.filled(288, 0.0f32),
+    hiss: [f32; 10] = [0.0; 10],
+    /// How much less of a tone the copies should have, now and before, and what that makes.
+    flat: [u64; 5] = [0; 5],
+    flat_was: [u64; 5] = [0; 5],
+    chirp: [f32; 5] = [0.0; 5],
+    /// Which bands have a tone that sticks out, and which had one at the end of the packet before.
+    tones: [bool; 48] = [false; 48],
+    tones_was: [bool; 64] = [false; 64],
+    noise_index: u64 = 0,
+    tone_index: u64 = 0,
+    /// The last gains, to change slowly from.
+    gains: Vec<f32> = std.Vec.filled(192, 0.0f32),
+    noises: Vec<f32> = std.Vec.filled(192, 0.0f32),
+    afresh: bool = true,
+    /// Which bands the packet before had: those it was given, and all.
+    given: u64 = 32,
+    top: u64 = 32,
+    /// The last samples, and low and high bands for 40 slots. The first 8 of those are from the packet before.
+    samples: Vec<f32> = std.Vec.filled(1312, 0.0f32),
+    low: Vec<f32> = std.Vec.filled(2560, 0.0f32),
+    high: Vec<f32> = std.Vec.filled(5120, 0.0f32),
+}
+
+/// Puts bands back together.
+pub struct Joiner { priv turn: korotkoff.vorbis.Turn, priv n: u64, priv v: Vec<f32>, priv x: Vec<f32>, priv y: Vec<f32> }
+
+/// Makes the high tones of one channel, or of two that belong together.
+pub struct Maker {
+    priv rate: u32,
+    /// Whether to add what's in the packet, and whether there was ever enough to do so.
+    priv on: bool = false,
+    pub known: bool = false,
+    /// Whether there was anything for it at all.
+    pub seen: bool = false,
+    priv h: Header = Header {},
+    priv b: Bands = Bands {},
+    priv together: bool = false,
+    priv sides: Vec<Side> = [],
+    priv joiners: Vec<Joiner> = [],
+    /// Makes two sides of one channel, once packets have what that takes.
+    pub two: korotkoff.sides.Maker,
+    priv books: Vec<Book> = [],
+    /// Cosines and sines to take sound apart with.
+    priv waves: Vec<f32> = [],
+    priv twist: Vec<f32> = [],
+    priv x: Vec<f32> = std.Vec.filled(5120, 0.0f32),
+    priv y: Vec<f32> = [],
+    priv copy: Vec<f32> = std.Vec.filled(5120, 0.0f32),
+}
+
+priv struct Broken {}
+
+/// `rate` is that of the low tones. `count` is 1 or 2 channels. With `same`, what comes out has the same rate, and not twice that.
+pub fn maker(rate: u32, count: u64, same: bool) -> Maker {
+    let m: Maker = Maker { rate: rate * 2, two: korotkoff.sides.maker() }
+    for _ in 0..count { m.sides.push(Side {}) }
+    for _ in 0..2u64 { m.joiners.push(joiner(if same { 32 } else { 64 })) }
+    for list in [LOUD_TIME[..], LOUD_BAND, LOUD_TIME_ROUGH, LOUD_BAND_ROUGH, SIDE_TIME, SIDE_BAND, SIDE_TIME_ROUGH, SIDE_BAND_ROUGH, NOISE_TIME, NOISE_SIDE_TIME] { m.books.push(book(list)) }
+    for k in 0..32u64 {
+        for n in 0..32u64 {
+            let (s, c) = std.f64.sin_cos(std.f64.PI / 32.0 * (k.to_f64() + 0.5) * (n.to_f64() + 0.5))
+            m.waves.push(c.to_f32())
+            m.waves.push(s.to_f32())
+        }
+        let (s, c) = std.f64.sin_cos(std.f64.PI / 32.0 * (k.to_f64() + 0.5) * 0.75)
+        m.twist.push(2.0 * c.to_f32())
+        m.twist.push(-2.0 * s.to_f32())
+    }
+    m
+}
+
+/// Forgets the sound before, to go on from somewhere else.
+pub fn Maker.cut(mut m: Maker) {
+    m.on = false
+    for i in 0..m.sides.len() { m.sides[i] = Side {} }
+    for j in mut m.joiners { std.slice.fill(mut j.v, 0.0) }
+    m.two.cut()
+}
+
+/// Has no high tones until there's a good packet again.
+pub fn Maker.lose(mut m: Maker) { m.on = false; m.two.lose() }
+
+// Reading.
+
+/// Reads what a packet has for the high tones, from bit `from` up to `end`. With `checked`, a sum to check it with comes first, which nothing here needs.
+pub fn Maker.read(mut m: Maker, d: [u8], from: u64, end: u64, checked: bool) {
+    let at: u64 = if checked { from + 10 } else { from }
+    m.on = false
+    m.seen = true
+    if korotkoff.bits.read(d, mut at, 1) == 1 { m.header(d, mut at) }
+    if !m.known { return }
+    let good: bool = try { m.data(d, mut at, end)?; true } catch { Broken {} => false }
+    if good && at <= end { m.on = true } else { m.lose() }
+}
+
+priv fn Maker.header(mut m: Maker, d: [u8], mut at: u64) {
+    let was: Range = m.h.range
+    let limits: u64 = m.h.limits
+    let h: Header = Header { rough: korotkoff.bits.read(d, mut at, 1) == 1 }
+    h.range.start = korotkoff.bits.read(d, mut at, 4)
+    h.range.stop = korotkoff.bits.read(d, mut at, 4)
+    h.range.skip = korotkoff.bits.read(d, mut at, 3)
+    at += 2
+    let more: bool = korotkoff.bits.read(d, mut at, 1) == 1
+    let most: bool = korotkoff.bits.read(d, mut at, 1) == 1
+    if more {
+        h.range.scale = korotkoff.bits.read(d, mut at, 2)
+        h.range.wide = korotkoff.bits.read(d, mut at, 1) == 1
+        h.range.noises = korotkoff.bits.read(d, mut at, 2)
+    }
+    if most {
+        h.limits = korotkoff.bits.read(d, mut at, 2)
+        h.most = korotkoff.bits.read(d, mut at, 2)
+        h.each = korotkoff.bits.read(d, mut at, 1) == 1
+        h.sudden = korotkoff.bits.read(d, mut at, 1) == 1
+    }
+    m.h = h
+    if m.known && h.range == was { if h.limits != limits { m.b.limits = limit(m.b, h.limits) }; return }
+    m.known = false
+    if lay(h.range, m.rate) is .Some(b) {
+        m.b = b
+        m.b.limits = limit(m.b, h.limits)
+        m.known = true
+        for s in mut m.sides { s.afresh = true; s.tones_was = [false; 64]; s.noise_index = 0 }
+    }
+}
+
+priv fn round(x: f64) -> u64 { (x + 0.5).to_u64() }
+
+/// Edges from `a` to `b`, each about as much higher than the one before, as the steps between them. The smallest come first.
+priv fn steps(a: u64, b: u64, n: u64) -> Vec<u64> {
+    let v: Vec<u64> = []
+    let was: u64 = a
+    for i in 1..n + 1 {
+        let x: u64 = round(a.to_f64() * std.f64.pow(b.to_f64() / a.to_f64(), i.to_f64() / n.to_f64()))
+        v.push(x - was)
+        was = x
+    }
+    v.sort()
+    v
+}
+
+/// Lays out the bands, if that makes sense.
+priv fn lay(r: Range, rate: u32) -> Option<Bands> {
+    let hz: u64 = rate.to_u64()
+    let least: u64 = if hz < 32000 { 3000 } else if hz < 64000 { 4000 } else { 5000 }
+    // Where the high tones could begin, by how fast the sound is.
+    let from: [i64; 16] = if hz < 18783 { [-8, -7, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7] }
+        else if hz < 23004 { [-5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 9, 11, 13] }
+        else if hz < 27713 { [-5, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 9, 11, 13, 16] }
+        else if hz < 37566 { [-6, -4, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 9, 11, 13, 16] }
+        else if hz < 75132 { [-4, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 9, 11, 13, 16, 20] }
+        else { [-2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 9, 11, 13, 16, 20, 24] }
+    let first: i64 = ((least * 128 + hz / 2) / hz).to_i64() + from[r.start]
+    if first < 1 { return .None }
+    let k0: u64 = first.to_u64()
+    let k2: u64 = if r.stop == 14 { k0 * 2 } else if r.stop == 15 { k0 * 3 } else {
+        let low: u64 = (least * 256 + hz / 2) / hz
+        if low == 0 || low > 64 { return .None }
+        let v: Vec<u64> = steps(low, 64, 13)
+        let x: u64 = low
+        for i in 0..r.stop { x += v[i] }
+        x
+    }
+    k2 = std.num.min(k2, 64)
+    let most: u64 = if hz <= 32000 { 48 } else if hz <= 44100 { 35 } else { 32 }
+    if k2 <= k0 || k2 - k0 > most { return .None }
+
+    let widths: Vec<u64> = []
+    if r.scale == 0 {
+        // All about as wide.
+        let by: u64 = if r.wide { 2 } else { 1 }
+        let n: u64 = if r.wide { (k2 - k0 + 2) / 4 * 2 } else { (k2 - k0) / 2 * 2 }
+        if n == 0 { return .None }
+        for _ in 0..n { widths.push(by) }
+        let sum: u64 = n * by
+        let i: u64 = 0
+        while sum > k2 - k0 { widths[i] -= 1; sum -= 1; i += 1 }
+        i = n - 1
+        while sum < k2 - k0 { widths[i] += 1; sum += 1; if i > 0 { i -= 1 } }
+    } else {
+        let each: f64 = [0.0f64, 6.0, 5.0, 4.0][r.scale]
+        let split: bool = 10000 * k2 > 22449 * k0
+        let k1: u64 = if split { k0 * 2 } else { k2 }
+        let n: u64 = round(each * std.f64.log2(k1.to_f64() / k0.to_f64())) * 2
+        if n == 0 { return .None }
+        widths = steps(k0, k1, n)
+        if widths[0] == 0 { return .None }
+        if split {
+            let n: u64 = round(each * std.f64.log2(k2.to_f64() / k1.to_f64()) / (if r.wide { 1.3 } else { 1.0 })) * 2
+            if n == 0 { return .None }
+            let more: Vec<u64> = steps(k1, k2, n)
+            let last: u64 = widths[widths.len() - 1]
+            if more[0] < last {
+                let by: u64 = std.num.min(last - more[0], (more[n - 1] - more[0]) / 2)
+                more[0] += by
+                more[n - 1] -= by
+                more.sort()
+            }
+            if more[0] == 0 { return .None }
+            for x in more { widths.push(x) }
+        }
+    }
+    let edges: Vec<u64> = [k0]
+    for w in widths { edges.push(edges[edges.len() - 1] + w) }
+    if r.skip + 1 >= edges.len() { return .None }
+
+    let b: Bands = Bands { first: edges[r.skip] }
+    for i in r.skip..edges.len() { b.fine.push(edges[i]) }
+    b.count = b.fine[b.fine.len() - 1] - b.first
+    if b.first > 32 || b.count > MOST || b.first + b.count > 64 { return .None }
+    // Rough bands are two fine ones, but for the first if there's one too many.
+    let odd: u64 = (b.fine.len() - 1) & 1
+    b.rough.push(b.first)
+    let i: u64 = 2 - odd
+    while i < b.fine.len() { b.rough.push(b.fine[i]); i += 2 }
+    let n: u64 = std.num.max(round(r.noises.to_f64() * std.f64.log2((b.first + b.count).to_f64() / b.first.to_f64())), 1)
+    if n > 5 { return .None }
+    let at: u64 = 0
+    b.noise.push(b.first)
+    for k in 0..n { at += (b.rough.len() - 1 - at) / (n - k); b.noise.push(b.rough[at]) }
+
+    // Copies are taken from as high as can be, and go up to about 16 kHz or to the end.
+    let (low, top) = (k0, b.first)
+    let goal: u64 = (2_048_000 + hz / 2) / hz
+    let k: u64 = edges.len() - 1
+    if goal < b.first + b.count { k = 0; while k < edges.len() - 1 && edges[k] < goal { k += 1 } }
+    let turns: u64 = 0
+    loop {
+        turns += 1
+        if turns > 20 { return .None }
+        let j: u64 = k
+        let (to, odd) = (edges[j], (edges[j] + k0) & 1)
+        while to + 1 + odd > k0 + low && j > 0 { j -= 1; to = edges[j]; odd = (to + k0) & 1 }
+        if to > top {
+            let n: u64 = to - top
+            if n + odd > k0 || b.copies.len() == 6 { return .None }
+            b.copies.push((k0 - odd - n, n))
+            top = to
+            low = to
+        } else { low = b.first }
+        if edges[k] < to + 3 { k = edges.len() - 1 }
+        if to == b.first + b.count { break }
+    }
+    if b.copies.len() > 1 && b.copies[b.copies.len() - 1].1 < 3 { b.copies.truncate(b.copies.len() - 1) }
+    if b.copies.is_empty() { return .None }
+    .Some(b)
+}
+
+/// Bands within which none may be raised much more than the others.
+priv fn limit(b: Bands, n: u64) -> Vec<u64> {
+    if n == 0 { return [b.first, b.first + b.count] }
+    let each: f64 = [0.0f64, 1.2, 2.0, 3.0][n]
+    let seams: Vec<u64> = [b.first]
+    for (_, n) in b.copies { seams.push(seams[seams.len() - 1] + n) }
+    let v: Vec<u64> = b.rough.clone()
+    for i in 1..seams.len() - 1 { v.push(seams[i]) }
+    v.sort()
+    // The end is one as well, also where the last copy was too small to bother with.
+    seams.push(b.first + b.count)
+    let i: u64 = 1
+    while i < v.len() {
+        if std.f64.log2(v[i].to_f64() / v[i - 1].to_f64()) * each >= 0.49 { i += 1; continue }
+        // Where copies meet stays an edge.
+        if v[i] == v[i - 1] || !seams.contains(v[i]) { let _ = v.remove(i) ?? 0 }
+        else if !seams.contains(v[i - 1]) { let _ = v.remove(i - 1) ?? 0 }
+        else { i += 1 }
+    }
+    v
+}
+
+priv fn Maker.data(mut m: Maker, d: [u8], mut at: u64, end: u64) fails { Broken } {
+    let count: u64 = m.sides.len()
+    if korotkoff.bits.read(d, mut at, 1) == 1 { at += 4 * count }
+    m.together = count == 2 && korotkoff.bits.read(d, mut at, 1) == 1
+    for i in 0..count {
+        let g: Grid = m.sides[i].g
+        let n: u64 = g.parts
+        m.sides[i].end = if n > 0 { g.at[n] } else { 16 }
+        m.sides[i].fine = n > 0 && g.fine[std.num.max(n, 1) - 1]
+        m.sides[i].burst = match g.burst { .Some(x) => n > 0 && x == n, .None => false }
+    }
+    let good: bool = true
+    if m.together {
+        try { m.grid(0, d, mut at)? } catch { Broken {} => good = false }
+        m.sides[1].g = m.sides[0].g
+        m.sides[1].rough = m.sides[0].rough
+    } else { for i in 0..count { if good { try { m.grid(i, d, mut at)? } catch { Broken {} => good = false } } } }
+    if !good { fail Broken {} }
+    let times: [[bool; 7]; 2] = [[false; 7]; 2]
+    for i in 0..count {
+        let g: Grid = m.sides[i].g
+        for k in 0..g.parts + g.noises { times[i][k] = korotkoff.bits.read(d, mut at, 1) == 1 }
+    }
+    for i in 0..count {
+        m.sides[i].flat_was = m.sides[i].flat
+        if i == 1 && m.together { m.sides[1].flat = m.sides[0].flat; continue }
+        for k in 0..m.b.noise.len() - 1 { m.sides[i].flat[k] = korotkoff.bits.read(d, mut at, 2) }
+    }
+    if m.together { for i in 0..count { m.loudness(i, times[i], d, mut at)?; m.noise(i, times[i], d, mut at)? } }
+    else { for i in 0..count { m.loudness(i, times[i], d, mut at)? }; for i in 0..count { m.noise(i, times[i], d, mut at)? } }
+    m.powers()
+    for i in 0..count {
+        m.sides[i].tones = [false; 48]
+        if korotkoff.bits.read(d, mut at, 1) == 1 { for k in 0..m.b.fine.len() - 1 { m.sides[i].tones[k] = korotkoff.bits.read(d, mut at, 1) == 1 } }
+    }
+    if korotkoff.bits.read(d, mut at, 1) == 1 {
+        let n: u64 = korotkoff.bits.read(d, mut at, 4)
+        if n == 15 { n += korotkoff.bits.read(d, mut at, 8) }
+        let to: u64 = at + n * 8
+        if to > end { fail Broken {} }
+        if at + 8 <= to {
+            // Two sides from one is all that anyone puts here.
+            if korotkoff.bits.read(d, mut at, 2) == 2 && count == 1 { m.two.read(d, at, to) }
+        }
+        at = to
+    }
+}
+
+/// How the packet is divided.
+priv fn Maker.grid(mut m: Maker, i: u64, d: [u8], mut at: u64) fails { Broken } {
+    let g: Grid = Grid {}
+    let kind: u64 = korotkoff.bits.read(d, mut at, 2)
+    let rough: bool = m.h.rough
+    if kind == 0 {
+        g.parts = 1u64 << korotkoff.bits.read(d, mut at, 2)
+        if g.parts > 4 { fail Broken {} }
+        if g.parts == 1 { rough = false }
+        let fine: bool = korotkoff.bits.read(d, mut at, 1) == 1
+        for k in 0..g.parts { g.at[k + 1] = 16 * (k + 1) / g.parts; g.fine[k] = fine }
+    } else {
+        // Where it starts and ends can move into the packets around it. What's between is told from either side.
+        let (from, to) = (0u64, 16u64)
+        if kind >= 2 { from = korotkoff.bits.read(d, mut at, 2) }
+        if kind != 2 { to += korotkoff.bits.read(d, mut at, 2) }
+        let ahead: u64 = if kind >= 2 { korotkoff.bits.read(d, mut at, 2) } else { 0 }
+        let back: u64 = if kind != 2 { korotkoff.bits.read(d, mut at, 2) } else { 0 }
+        g.parts = ahead + back + 1
+        if g.parts > 5 { fail Broken {} }
+        g.at[0] = from
+        g.at[g.parts] = to
+        for k in 0..ahead { g.at[k + 1] = g.at[k] + korotkoff.bits.read(d, mut at, 2) * 2 + 2 }
+        for k in 0..back {
+            let by: u64 = korotkoff.bits.read(d, mut at, 2) * 2 + 2
+            if by > g.at[g.parts - k] { fail Broken {} }
+            g.at[g.parts - 1 - k] = g.at[g.parts - k] - by
+        }
+        let bits: u64 = 64 - g.parts.leading_zeros()
+        let which: u64 = korotkoff.bits.read(d, mut at, bits)
+        if which > g.parts + 1 { fail Broken {} }
+        if kind == 2 {
+            if which > 1 { g.burst = .Some(which - 1) }
+            for k in 0..g.parts { g.fine[k] = korotkoff.bits.read(d, mut at, 1) == 1 }
+        } else {
+            if which > 0 { g.burst = .Some(g.parts + 1 - which) }
+            for k in 0..g.parts { g.fine[if kind == 1 { g.parts - 1 - k } else { k }] = korotkoff.bits.read(d, mut at, 1) == 1 }
+        }
+        g.noise_at[1] = g.at[if kind == 2 { if which == 0 { 1 } else if which == 1 { g.parts - 1 } else { which - 1 } } else if which <= 1 { g.parts - 1 } else { g.parts + 1 - which }]
+    }
+    for k in 0..g.parts { if g.at[k] >= g.at[k + 1] { fail Broken {} } }
+    g.noises = if g.parts > 1 { 2 } else { 1 }
+    if kind == 0 { g.noise_at[1] = g.at[g.parts / 2] }
+    g.noise_at[0] = g.at[0]
+    g.noise_at[g.noises] = g.at[g.parts]
+    if g.noises == 2 && (g.noise_at[1] <= g.noise_at[0] || g.noise_at[1] >= g.noise_at[2]) { fail Broken {} }
+    m.sides[i].g = g
+    m.sides[i].rough = rough
+}
+
+/// How loud each band of each part is. Of two channels that belong together, the second only has which side is louder.
+priv fn Maker.loudness(mut m: Maker, i: u64, times: [bool; 7], d: [u8], mut at: u64) fails { Broken } {
+    let side: bool = i == 1 && m.together
+    let g: Grid = m.sides[i].g
+    let rough: bool = m.sides[i].rough
+    let books: u64 = (if side { 4 } else { 0 }) + (if rough { 2 } else { 0 })
+    let zero: i32 = if side { if rough { 12 } else { 24 } } else if rough { 31 } else { 60 }
+    let first: u64 = (if side { 5 } else { 6 }) + (if rough { 0 } else { 1 })
+    let by: i32 = if side { 2 } else { 1 }
+    let was: [i32; 48] = m.sides[i].loud_was
+    let fine: bool = m.sides[i].fine
+    for p in 0..g.parts {
+        let n: u64 = (if g.fine[p] { m.b.fine.len() } else { m.b.rough.len() }) - 1
+        let now: [i32; 48] = [0; 48]
+        for k in 0..n {
+            let x: i32 = 0
+            if times[p] {
+                // The bands before may have been others.
+                let from: u64 = k
+                if g.fine[p] && !fine { from = 0; while from + 2 < m.b.rough.len() && m.b.rough[from + 1] <= m.b.fine[k] { from += 1 } }
+                if !g.fine[p] && fine { from = 0; while from + 2 < m.b.fine.len() && m.b.fine[from] < m.b.rough[k] { from += 1 } }
+                x = was[from] + (m.books[books].next(d, mut at) - zero) * by
+            } else if k == 0 { x = korotkoff.bits.read(d, mut at, first).to_i32() * by }
+            else { x = now[k - 1] + (m.books[books + 1].next(d, mut at) - zero) * by }
+            if x < 0 || x > 127 { fail Broken {} }
+            now[k] = x
+            m.sides[i].loud[p * MOST + k] = x
+        }
+        was = now
+        fine = g.fine[p]
+    }
+    m.sides[i].loud_was = was
+}
+
+/// How much noise there is.
+priv fn Maker.noise(mut m: Maker, i: u64, times: [bool; 7], d: [u8], mut at: u64) fails { Broken } {
+    let side: bool = i == 1 && m.together
+    let (time, band) = if side { (9u64, 7u64) } else { (8u64, 3u64) }
+    let zero: i32 = if side { 12 } else { 31 }
+    let by: i32 = if side { 2 } else { 1 }
+    let g: Grid = m.sides[i].g
+    let was: [i32; 5] = m.sides[i].noise_was
+    for p in 0..g.noises {
+        for k in 0..m.b.noise.len() - 1 {
+            let x: i32 = if times[g.parts + p] { was[k] + (m.books[time].next(d, mut at) - zero) * by }
+                else if k == 0 { korotkoff.bits.read(d, mut at, 5).to_i32() * by }
+                else { was[k - 1] + (m.books[band].next(d, mut at) - zero) * by }
+            if x < 0 || x > 30 { fail Broken {} }
+            was[k] = x
+            m.sides[i].noise[p * 5 + k] = x
+        }
+    }
+    m.sides[i].noise_was = was
+}
+
+/// 2 to the power of half of `n`, within reason.
+priv fn two(n: i32) -> f32 {
+    let x: f32 = std.f32.from_bits((std.num.clamp(n >> 1, -60, 60) + 127).to_u32() << 23)
+    if n & 1 == 1 { x * 1.41421356 } else { x }
+}
+
+/// Turns what was read into loudness, for both channels.
+priv fn Maker.powers(mut m: Maker) {
+    for i in 0..m.sides.len() {
+        let by: i32 = if m.sides[i].rough { 2 } else { 1 }
+        for p in 0..m.sides[i].g.parts {
+            for k in 0..MOST {
+                // Damage can ask for far more than any sound has, and later packets go on from there.
+                m.sides[i].power[p * MOST + k] = if m.together {
+                    let x: f32 = two(std.num.min(m.sides[0].loud[p * MOST + k] * by + 14, LOUDEST))
+                    let y: i32 = 24 - m.sides[1].loud[p * MOST + k] * by
+                    x / (1.0 + two(if i == 0 { y } else { - y }))
+                } else { two(std.num.min(m.sides[i].loud[p * MOST + k] * by + 12, LOUDEST)) }
+            }
+        }
+        for k in 0..10u64 {
+            m.sides[i].hiss[k] = if m.together {
+                let y: i32 = 24 - m.sides[1].noise[k] * 2
+                two(14 - m.sides[0].noise[k] * 2) / (1.0 + two(if i == 0 { y } else { - y }))
+            } else { two(12 - m.sides[i].noise[k] * 2) }
+        }
+    }
+}
+
+// Making.
+
+/// Makes a channel's sound from its low tones, 1024 samples of them.
+pub fn Maker.make(mut m: Maker, i: u64, low: [f32], mut out: Vec<f32>) {
+    m.bands(i, low)
+    out.clear()
+    m.joiners[i].join(m.x, mut out)
+}
+
+/// Makes both sides from one channel.
+pub fn Maker.both(mut m: Maker, low: [f32], mut left: Vec<f32>, mut right: Vec<f32>) {
+    let was: u64 = m.sides[0].top
+    m.bands(0, low)
+    left.clear()
+    right.clear()
+    if m.y.is_empty() { m.y = std.Vec.filled(ALL * 128, 0.0f32) }
+    m.two.split(mut m.x, mut m.y, m.sides[0].top, was)
+    m.joiners[0].join(m.x, mut left)
+    m.joiners[1].join(m.y, mut right)
+}
+
+/// Puts all bands of a channel into `x`. The lowest have 6 slots more than a packet, from what follows.
+priv fn Maker.bands(mut m: Maker, i: u64, low: [f32]) {
+    let s: Side = std.mem.replace(mut m.sides[i], Side {})
+    m.apart(mut s, low)
+    let from: u64 = 0
+    if m.on {
+        from = if s.end > 16 { (s.end - 16) * 2 } else { 0 }
+        m.adjust(mut s)
+    } else { s.g = Grid {}; s.fine = false; s.burst = false; s.end = 16; s.tones_was = [false; 64]; s.afresh = true }
+    let (first, top) = if m.on { (m.b.first, m.b.first + m.b.count) } else { (32u64, 32u64) }
+    std.slice.fill(mut m.x, 0.0)
+    for t in 0..SLOTS + 6 {
+        let (a, b) = if t < from { (s.given, s.top) } else { (first, top) }
+        let _ = std.slice.copy_from(mut m.x[t * 128..t * 128 + a * 2], s.low[(t + 2) * 64..(t + 2) * 64 + a * 2])
+        if t < SLOTS && b > a { let _ = std.slice.copy_from(mut m.x[t * 128 + a * 2..t * 128 + b * 2], s.high[t * 128 + a * 2..t * 128 + b * 2]) }
+    }
+    s.given = first
+    s.top = top
+    m.sides[i] = s
+}
+
+/// Takes sound apart into 32 bands.
+@overflow(wrap)
+priv fn Maker.apart(m: Maker, mut s: Side, low: [f32]) {
+    // What the last packet had above its low tones isn't there for this one.
+    for t in 0..BEFORE {
+        for k in 0..64u64 { s.low[t * 64 + k] = if k < s.given * 2 { s.low[(t + SLOTS) * 64 + k] } else { 0.0 } }
+        for k in 0..128u64 { s.high[t * 128 + k] = s.high[(t + SLOTS) * 128 + k] }
+    }
+    std.slice.fill(mut s.high[BEFORE * 128..], 0.0)
+    for i in 0..288u64 { s.samples[i] = s.samples[1024 + i] }
+    // Loudness is told for samples of 16 bits.
+    for i in 0..1024u64 { s.samples[288 + i] = low[i] * 32768.0 }
+    let (a, b) = ([0.0f32; 32], [0.0f32; 32])
+    for t in 0..SLOTS {
+        let last: u64 = 288 + 32 * t + 31
+        for n in 0..32u64 {
+            let (x, y) = (0.0f32, 0.0f32)
+            for j in 0..5u64 {
+                x += s.samples[last - n - 64 * j] * WINDOW[2 * n + 128 * j]
+                y += s.samples[last - 63 + n - 64 * j] * WINDOW[126 - 2 * n + 128 * j]
+            }
+            a[n] = x - y
+            b[n] = x + y
+        }
+        for k in 0..32u64 {
+            let w: [f32] = m.waves[k * 64..k * 64 + 64]
+            let (re, im) = (0.0f32, 0.0f32)
+            for n in 0..32u64 { re += a[n] * w[2 * n]; im += b[n] * w[2 * n + 1] }
+            let (c, d) = (m.twist[2 * k], m.twist[2 * k + 1])
+            s.low[(t + BEFORE) * 64 + 2 * k] = re * c - im * d
+            s.low[(t + BEFORE) * 64 + 2 * k + 1] = re * d + im * c
+        }
+    }
+}
+
+/// Copies low bands to high ones, with their tones made weaker by as much as each part of the noise says.
+@overflow(wrap)
+priv fn Maker.raise(mut m: Maker, mut s: Side) {
+    for k in 0..m.b.noise.len() - 1 {
+        let now: f32 = match (s.flat_was[k], s.flat[k]) { (0, 1) | (1, 0) => 0.6, (_, 0) => 0.0, (_, 1) => 0.75, (_, 2) => 0.9, _ => 0.98 }
+        let was: f32 = s.chirp[k]
+        let x: f32 = if now < was { 0.75 * now + 0.25 * was } else { 0.90625 * now + 0.09375 * was }
+        s.chirp[k] = if x < 0.015625 { 0.0 } else { std.f32.min(x, 0.99609375) }
+    }
+    let (from, to) = (s.g.at[0] * 2 + 2, s.g.at[s.g.parts] * 2 + 2)
+    let at: u64 = m.b.first
+    for (first, count) in m.b.copies {
+        for k in first..first + count {
+            // How each number follows from the two before it.
+            let (r01, i01, r02, i02, r12, i12, r11, r22) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64)
+            for t in 2..ALL {
+                let o: u64 = t * 64 + 2 * k
+                let (ar, ai, br, bi, cr, ci) = (s.low[o].to_f64(), s.low[o + 1].to_f64(), s.low[o - 64].to_f64(), s.low[o - 63].to_f64(), s.low[o - 128].to_f64(), s.low[o - 127].to_f64())
+                r01 += ar * br + ai * bi
+                i01 += ai * br - ar * bi
+                r02 += ar * cr + ai * ci
+                i02 += ai * cr - ar * ci
+                r12 += br * cr + bi * ci
+                i12 += bi * cr - br * ci
+                r11 += br * br + bi * bi
+                r22 += cr * cr + ci * ci
+            }
+            let d: f64 = r22 * r11 - (r12 * r12 + i12 * i12) / 1.000001
+            let (a0, b0, a1, b1) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+            if d != 0.0 { a1 = (r01 * r12 - i01 * i12 - r02 * r11) / d; b1 = (i01 * r12 + r01 * i12 - i02 * r11) / d }
+            if r11 != 0.0 { a0 = - (r01 + a1 * r12 + b1 * i12) / r11; b0 = - (i01 + b1 * r12 - a1 * i12) / r11 }
+            if a0 * a0 + b0 * b0 >= 16.0 || a1 * a1 + b1 * b1 >= 16.0 { a0 = 0.0; b0 = 0.0; a1 = 0.0; b1 = 0.0 }
+            let part: u64 = 0
+            while part + 2 < m.b.noise.len() && m.b.noise[part + 1] <= at { part += 1 }
+            let by: f32 = s.chirp[part]
+            let (a0, b0, a1, b1) = (a0.to_f32() * by, b0.to_f32() * by, a1.to_f32() * by * by, b1.to_f32() * by * by)
+            for t in from..std.num.min(to, ALL) {
+                let o: u64 = t * 64 + 2 * k
+                let (br, bi, cr, ci) = (s.low[o - 64], s.low[o - 63], s.low[o - 128], s.low[o - 127])
+                m.copy[t * 128 + 2 * at] = s.low[o] + a0 * br - b0 * bi + a1 * cr - b1 * ci
+                m.copy[t * 128 + 2 * at + 1] = s.low[o + 1] + a0 * bi + b0 * br + a1 * ci + b1 * cr
+            }
+            at += 1
+        }
+    }
+    // Where the last copy was too small to bother with.
+    while at < m.b.first + m.b.count { for t in from..std.num.min(to, ALL) { m.copy[t * 128 + 2 * at] = 0.0; m.copy[t * 128 + 2 * at + 1] = 0.0 }; at += 1 }
+}
+
+/// Makes the high bands as loud as they should be, and adds noise and tones.
+@overflow(wrap)
+priv fn Maker.adjust(mut m: Maker, mut s: Side) {
+    m.raise(mut s)
+    let g: Grid = s.g
+    let (first, count) = (m.b.first, m.b.count)
+    let gains: Vec<f32> = std.Vec.filled((g.parts + 4) * MOST, 0.0f32)
+    let noises: Vec<f32> = std.Vec.filled((g.parts + 4) * MOST, 0.0f32)
+    // Which of those each slot has: the last four of the packet before, and then the parts.
+    let which: [u64; 48] = [0; 48]
+    for k in 0..4 * MOST { gains[k] = s.gains[k]; noises[k] = s.noises[k] }
+    for k in 0..4u64 { which[g.at[0] * 2 + k] = k }
+    let slow: [f32; 5] = [0.33333333, 0.30150283, 0.21816949, 0.11516383, 0.03183050]
+    let now: [bool; 64] = [false; 64]
+    for p in 0..g.parts {
+        let (from, to) = (g.at[p] * 2, g.at[p + 1] * 2)
+        let burst: bool = g.burst == .Some(p)
+        let quiet: bool = burst || p == 0 && s.burst
+        let edges: [u64] = if g.fine[p] { m.b.fine } else { m.b.rough }
+        let nth: u64 = if g.noises > 1 && g.at[p] >= g.noise_at[1] { 1 } else { 0 }
+
+        // A tone starts with what's sudden, or goes on from before.
+        let sticks: [bool; 64] = [false; 64]
+        for k in 0..m.b.fine.len() - 1 {
+            let mid: u64 = (m.b.fine[k] + m.b.fine[k + 1]) / 2
+            let begun: bool = match g.burst { .Some(x) => p >= x, .None => true }
+            sticks[mid] = s.tones[k] && (begun || s.tones_was[mid])
+        }
+        now = sticks
+
+        let want: [f32; 64] = [0.0; 64]
+        let have: [f32; 64] = [0.0; 64]
+        let hiss: [f32; 64] = [0.0; 64]
+        let near: [bool; 64] = [false; 64]
+        for b in 0..edges.len() - 1 {
+            let any: bool = false
+            for k in edges[b]..edges[b + 1] { any = any || sticks[k] }
+            for k in edges[b]..edges[b + 1] { want[k] = s.power[p * MOST + b]; near[k] = any }
+        }
+        for b in 0..m.b.noise.len() - 1 { for k in m.b.noise[b]..m.b.noise[b + 1] { hiss[k] = s.hiss[nth * 5 + b] } }
+        for k in first..first + count {
+            let sum: f32 = 0.0
+            for t in from + 2..to + 2 { let (x, y) = (m.copy[t * 128 + 2 * k], m.copy[t * 128 + 2 * k + 1]); sum += x * x + y * y }
+            have[k] = sum / (to - from).to_f32()
+        }
+        if !m.h.each {
+            for b in 0..edges.len() - 1 {
+                let sum: f32 = 0.0
+                for k in edges[b]..edges[b + 1] { sum += have[k] }
+                for k in edges[b]..edges[b + 1] { have[k] = sum / (edges[b + 1] - edges[b]).to_f32() }
+            }
+        }
+
+        let tones: [f32; 64] = [0.0; 64]
+        for b in 0..m.b.limits.len() - 1 {
+            let (lo, hi) = (m.b.limits[b], m.b.limits[b + 1])
+            let (all, was) = (1.0e-12f32, 1.0e-12f32)
+            for k in lo..hi { all += want[k]; was += have[k] }
+            let most: f32 = std.f32.min([0.70795f32, 1.0, 1.41254, 1.0e10][m.h.most] * std.f32.sqrt(all / was), 1.0e5)
+            let made: f32 = 1.0e-12
+            for k in lo..hi {
+                let part: f32 = want[k] / (1.0 + hiss[k])
+                let noise: f32 = std.f32.sqrt(part * hiss[k])
+                let tone: f32 = if sticks[k] { std.f32.sqrt(part) } else { 0.0 }
+                let gain: f32 = std.f32.sqrt(if near[k] { part * hiss[k] / (1.0 + have[k]) } else if quiet { want[k] / (1.0 + have[k]) } else { part / (1.0 + have[k]) })
+                if gain > most { noise *= most / gain; gain = most }
+                made += have[k] * gain * gain + tone * tone + (if quiet || sticks[k] { 0.0 } else { noise * noise })
+                gains[(p + 4) * MOST + k - first] = gain
+                noises[(p + 4) * MOST + k - first] = noise
+                tones[k] = tone
+            }
+            // What the limit took away is given to all alike.
+            let more: f32 = std.f32.min(std.f32.sqrt(all / made), 1.584893192)
+            for k in lo..hi {
+                gains[(p + 4) * MOST + k - first] *= more
+                noises[(p + 4) * MOST + k - first] *= more
+                tones[k] *= more
+            }
+        }
+        if s.afresh {
+            for j in 0..4u64 { for k in 0..MOST { gains[j * MOST + k] = gains[4 * MOST + k]; noises[j * MOST + k] = noises[4 * MOST + k] } }
+            s.afresh = false
+        }
+
+        for t in from..to {
+            which[t + 4] = p + 4
+            let (gain, noise) = ([0.0f32; 48], [0.0f32; 48])
+            for k in 0..count {
+                if m.h.sudden || quiet { gain[k] = gains[(p + 4) * MOST + k]; noise[k] = noises[(p + 4) * MOST + k]; continue }
+                for j in 0..5u64 { let o: u64 = which[t + 4 - j] * MOST + k; gain[k] += gains[o] * slow[j]; noise[k] += noises[o] * slow[j] }
+            }
+            for k in 0..count {
+                let o: u64 = (t * 64 + first + k) * 2
+                let (re, im) = (m.copy[o + 256] * gain[k], m.copy[o + 257] * gain[k])
+                s.noise_index = (s.noise_index + 1) & 511
+                let tone: f32 = tones[first + k]
+                if tone != 0.0 {
+                    // Each slot is a quarter of a turn on.
+                    let up: f32 = if (first + k) & 1 == 0 { tone } else { - tone }
+                    match s.tone_index { 0 => re += tone, 1 => im += up, 2 => re -= tone, _ => im -= up }
+                } else if !quiet { re += noise[k] * HISS[2 * s.noise_index]; im += noise[k] * HISS[2 * s.noise_index + 1] }
+                s.high[o] = re
+                s.high[o + 1] = im
+            }
+            s.tone_index = (s.tone_index + 1) & 3
+        }
+    }
+    let end: u64 = g.at[g.parts] * 2
+    for j in 0..4u64 { for k in 0..MOST { s.gains[j * MOST + k] = gains[which[end + j] * MOST + k]; s.noises[j * MOST + k] = noises[which[end + j] * MOST + k] } }
+    s.tones_was = now
+}
+
+priv fn joiner(n: u64) -> Joiner { Joiner { turn: korotkoff.vorbis.turn(2 * n), n, v: std.Vec.filled(20 * n + SLOTS * 2 * n, 0.0f32), x: std.Vec.filled(n, 0.0f32), y: std.Vec.filled(4 * n, 0.0f32) } }
+
+/// Turns 32 slots of bands into sound, 64 samples or 32 for each.
+@overflow(wrap)
+priv fn Joiner.join(mut j: Joiner, x: [f32], mut out: Vec<f32>) {
+    let n: u64 = j.n
+    let step: u64 = 64 / n
+    // The newest come first.
+    for i in 0..18 * n { let k: u64 = 18 * n - 1 - i; j.v[SLOTS * 2 * n + k] = j.v[k] }
+    for t in 0..SLOTS {
+        let at: u64 = (SLOTS - 1 - t) * 2 * n
+        for k in 0..n { j.x[k] = x[(t * 64 + k) * 2] }
+        korotkoff.vorbis.inverse(mut j.turn, j.x, mut j.y[..2 * n])
+        for k in 0..n { j.x[k] = x[(t * 64 + n - 1 - k) * 2 + 1] }
+        korotkoff.vorbis.inverse(mut j.turn, j.x, mut j.y[2 * n..])
+        for i in 0..2 * n {
+            let from: u64 = if i >= n / 2 { i - n / 2 } else { i + n + n / 2 }
+            let sum: f32 = if i & 1 == 0 { j.y[from] - j.y[2 * n + from] } else { j.y[from] + j.y[2 * n + from] }
+            j.v[at + i] = (if i >= n / 2 { - sum } else { sum }) / 64.0 / 32768.0
+        }
+        for k in 0..n {
+            let sum: f32 = 0.0
+            for i in 0..5u64 { sum += j.v[at + 4 * n * i + k] * WINDOW[(2 * n * i + k) * step] + j.v[at + 4 * n * i + 3 * n + k] * WINDOW[(2 * n * i + n + k) * step] }
+            out.push(sum)
+        }
+    }
+}

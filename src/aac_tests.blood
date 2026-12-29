@@ -1,0 +1,119 @@
+/// Small pieces of HE-AAC, and what FFmpeg makes of them.
+namespace korotkoff.aac_tests
+
+/// Two channels of plain AAC at 16 kHz, with all kinds of high tones made up by `test/aac_test.py`.
+priv const HIGH: [str; 7] = [
+    "dc004c61766336332e312e31303200424c1d5c402a282509884aa1108ddfbea2f89c759bcaccdb7c034cb4cb4cb4ca44b4cb54675cb981b5f94521830470bea6919d9d9d9d9da62e35555058028ddba8a3e9af5fd28ddba8a35d1af59e09e0b9157a55f03f7f3d7411214402e28a28a88454528504566f7c5f1bd5f9e2b9ccade5723a45c0d193464205ccd189196d553293545fcc8d35f48203517f1e3f2cb3658917dfae620376ea28d7451ba8a28a28dd45145145146ef97cb8f140874b2fbd139fabef0ddcf99f6e8055591717ffabf7f7febba0827fd79bfedff7fe4d0480e0",
+    "214a6c80080a00204e3f764b0bb25d592e9ff8ffdfcbbfff0fc7fa7d67ffd2ffcfeb5f3ffe1fcff9ff1fa7ffdeffdfe35ebffc3f1fe7ef5fff57ff3fae3edffe1ff3fafdc5f718b3669842252242a7c1babba631b48c8008c51504f7eb8a4e93a4f04732e9bf2d7bf79029d48f72608e71980862898a8a2d6f3eb9245be46221402110a0cc14d7f648dd1ace98e713892a24fc8cf3645f92b645f919e6c93e255fff6bfd3ef3cebffef75dfff97ffd6ff4fd7cfdf5fff4baffff5e3ffeb7fa7eafbebffe975e3ffe1fff5bfd3fc71edafffabd7fff80f5b2bcc7a7ae91535d5324fa8691fcb208c61b2f82857ca857c8e73981818451287d1e9a737e5293434d754ae82309ecd5af66ad7b294a45145916d03551b279ce613cfbc8b5006b89bb9b9e88708fff8fbf3ff7ff77fe1fea94fff1afff257e7fcbfd3ffefffc7ffb7f14fdfcffeffe13c8ff3c3438",
+    "21778f0280001385315ab7fd3fbff3f8f8d6b57a90df7dfe9fdffe7f1e7ceaf500cfefa0640f8668108c999b1ee508f8300efbc203633fb900e0f8cc027dcc432bc0611e21fc41fc3f81fc7f88fe1030997f840fe384ca4e0bbca23e088bcaadd7bfbff5ffafd7b579cbba9cee6fbd7ffdbffcff1980123c2799fc2cc2f37f08b17f181fc20a7f189e61e41e628806f19d401b970b02b0961e5ffbf86fffbfff3dff7bf7ff7fffa7ffac6ffdff817ff3ffbfe47ff612900e",
+    "21178806300010a4e1591559bfffc9fbffffaeaf5abbea939e7c7afffc3fff2f5c71abbb145145145141820c28350678014514506a28a28a280537efdf4dfbdbf79bcdfdd337efbb7ef37efb8d5145145145145145145145145145145145145145143e0bfc84311f95bcc7ffd8ffd3ffff7efaf6f66519bca7e7ffebfffc7c5a035b5cb5ebd7aca5107b116b6614de04f3cf3cf3cf3cf3ce2451a0378be8b4625b73f7ff3fff5fff5fffbd0b8dfddff3fbfefff3fff5ffe8effbfcfef3f97f9aca0070",
+    "21178f81d1801025116b2abfff67f3ffefe35ad5eb53337befd7ffe6fffdbc75c5dea03cf3cf3cf3d83618752a754e2713cf3a84ea13cf3cf3cf3cf3cf3ce1b362db0d9b1b0d9b22d91366cd916cd9b228801af5ebd7af5ebd7af588117f950423f2b2aabffee7ff87fff0f6e3daf5353337cf2febfff93ffe3fbc88004b792937df7dee00d5ab56cd9b2f030303030303030914680de39a803116daa7cddfffbffd7febef13ff9ffbf9f7feb7fefff5fe2bf9ff7ffa7fb7efff9fe9ff77f3fc681c",
+    "21178f00200014a3e2bc7fc7e3f7d6b5ad7d78de656f37ffa7fefad5cb9066f968f9e6f93e6c906866686668660da290f936c33c7e70f9468cedb093e7f92e7ce1f28fce19df38087ca3b5f28fcd58fce1f27ce1f27cdf28fcdf27cd4a30f210b8221f314dfafe9ff3e6f57c75e77e22bf3bebffe2fbf38a00347ce1f26ddaccd14ccd14cc6d8219e39e26d8486f0290781146f18d401b4c88aa677585fff5ffc7ddeffdaffe7fbc8ffbf8fefdffbffdfefdbb8efbf9fe974dd90e",
+    "21178f8723801525e15fc6bf177ad6bdbbcccccdf8f1f8d6ae49633e8c99b3e8c9993efa0646f39646f3c391b7481800007617cd9c9f33a4f874807400e8f720d80e9b384379c01ee5903a59067190670f8ce32058f836719067a91871045e110f9856739c7c6b5be38e33c457db7e7fa7dfbc500065f162f0d30f9a0065830e58655201958a3e662798f2787784e8a01cefffdfdfc877ddfe7ff7ffc7efff59dfe8fee40070",
+]
+/// What FFmpeg makes of it: every 773rd number from 8192 on, times 100,000.
+priv const HIGH_SOUND: [i32; 27] = [9480, 15685, -15637, 29349, -36236, -45456, -9159, 7490, 17496, -654, 40093, -25871, -14139, -11615, 6624, 31128, 43315, -27092, 52536, 5501, -13799, 21063, -1486, -16336, 33821, 19824, 19111]
+
+/// One channel, with what makes two of it as well.
+priv const SIDES: [str; 7] = [
+    "dc004c61766336332e312e3130320002a09e2798dfe67c7c5ea75d66f32b37f3ebf5eb524b802424242424242426de5941e839baf5eb8350a0a375ebd77c30a8133254b34c1334c7264a96698e4c70e3bbd3b7e3ca7965c5e596596596596596596596596596596596596596596596596596596597792ee7ccfb7400451f1f47c66dd9097e278044553d29ed4ec89d913d29e13dd38e9eb27dffb7ef9bdfdfff7feffaf77fbfdcffe807",
+    "013894d9fbb2506d92c2ec974ffc7fefe5e3ff4fc7f8fbe7ffd2ffcfeb5f3ffe1fcff9fbfafffbdffbfc6bd7ff87e3fcfdebffeaffe7f5c7dbffc3fe7f5fb8bee3166cd30844a44854f8375774c636918c4623145417efa532a4a92a411ccba6f0437a6814ea47b9304738cd90998a262a2451fb7d7248b7e11841b1041b1a94d7f648d4749d31ce271bc83500a21ff3efef9fe37c52234bf6240a414fa28d38938938da71a4e369e8efbdffbdfb77767f7dffffcfd7fb7fc038",
+    "013aef0a62b6fbfcff7fe7eff5ad6af521befbfd3fbffbfebe7cdeb50075df7070f86680432666c3ba21193e0077de103e3300efbc21fc9f0027dcc432bc0611e21fc4303c9e13cde23f8ff125083f8f84fe1e2286f23d40bbbfff8bffe7fff3fffe5fffd77ef3ffa337b7fd7ff5dff2fe3fd907c0e18927a9389698a454a7fbdfabfbff9ffbf00e",
+    "010a2f0a22d5667ffe5fdffffd757ad5ddc8df3e3d7ffe1fff97ae38bd5d8a28a28a28a0c106141a83502814514506a28a28a28a28a28a28a28e9537a9bcde6fee99bf7ddbf79bf7dcdfbf7ef6fdf737efdfbf7b7efdfbeedfbf7efdf76f28d05f5ffcdffbbf5fdfc3e37152588a7d349a4e53d813b5a9e13dd3b93b93c2784e5349d27b2bf7ff7fd9fdffdecffdeefdeef7fb6000e0",
+    "01022f0bce739fffc3fcfffbf8d6b57abbccdefbf5fff9bfff6f1c71abbb02713cf3ce91b0c3a953aa71389d53a84f389e71fafd7ea8a285d140a2814501740145028028a0c2830145000a28a00a28a28351451418514514185145145140decba82c945447ff3ffbf7febf13ffcfebefd1c3f50b306cffb31c99593fd7d56fdfef7abffaffbfbbbffbdbfefffdfffdffff9fffeffffafd5ff3dd6ffeffeeffbb759ffffedfeffeee61ffe7fff32dffffbffa8feaffdff7dbbffefbdf7cfefb5affeff3ce7dbfefff7fdbdcbef6dfef7f7fdfc1c0",
+    "014e2f07c573ff1f8fdf5ad6b5f5e37995bcdffe9ffbeb572e419b3e8db9be4f9b241a199a199a19836b3c690f936c33c7e70f9468cedb093e7f92e7ce19df38677ce1f28ed87ca3f37ca3f3678fce1f27ce1f27cdf28fcdf27cdbcff7540781a135fd815b77bff7f3e9fb6ffd7ff7dffcfff3fbff7fdffd7ff7bff97df68d1801f1794223736f7279fff727fff25b33959fedfb777337eb8cdcd7efd7beef7eff795caffefbbffe0038",
+    "01562f0bc567db5f7d5eb5af6ef37599bf1e3f1ad4b92c3b0bedbba1fcc9f7d0321b393e6749f33a40c000f876138749f33a4f874807400e8f720de7206ce106ce590670f8596419c6419c6419c640e8f836719067de37a2881bfd7fcfff7ffe3dfefff12f85436dff7effdfff7ffdffbffedeb3fdbf7fbf3ef7da77ff7f7001c0",
+]
+/// What FFmpeg makes of it: every 773rd number from 8192 on, times 100,000.
+priv const SIDES_SOUND: [i32; 27] = [-17395, -38181, -40825, 15451, -46509, 25715, -13289, -16482, 22941, 1935, 27301, -10705, -6593, 13525, 37060, 25930, 20726, -58271, 37173, -7336, -2352, 40313, 10266, -15261, 29580, -38524, -1699]
+
+priv fn unhex(row: str) -> Vec<u8> {
+    let d: Vec<u8> = []
+    let _ = d.push_hex_decoded(row) ?? 0
+    d
+}
+
+/// AAC of the plain kind at 16 kHz, or HE-AAC (5) or HE-AAC v2 (29) at 32 kHz with that inside.
+priv fn setup(kind: u8, channels: u8) -> [u8; 4] {
+    if kind == 2 { return [2 << 3 | 8 >> 1, channels << 3, 0, 0] }
+    [kind << 3 | 8 >> 1, channels << 3 | 5 >> 1, (5 & 1) << 7 | 2 << 2, 0]
+}
+
+priv fn near(sound: [f32], want: [i32]) -> bool {
+    for i in 0..want.len() { if std.f32.abs(sound[8192 + 773 * i] * 100000.0 - want[i].to_f32()) > 20.0 { return false } }
+    sound.len() == 7 * 2048 * 2
+}
+
+test "high tones are made as told" {
+    let d = korotkoff.aac.decoder(setup(5, 2))?
+    assert d.info.format.rate == 32000 && d.info.format.channels == 2 && d.frames() == 2048
+    let sound: Vec<f32> = []
+    for p in HIGH { assert d.feed(unhex(p), mut sound) == 2048 }
+    assert d.bad == 0 && !d.dull && near(sound, HIGH_SOUND)
+}
+
+test "both sides are made from one channel" {
+    let d = korotkoff.aac.decoder(setup(29, 1))?
+    assert d.info.format.rate == 32000 && d.info.format.channels == 2
+    let sound: Vec<f32> = []
+    for p in SIDES { let _ = d.feed(unhex(p), mut sound) }
+    assert d.bad == 0 && near(sound, SIDES_SOUND)
+}
+
+test "a look at a packet finds what the setup doesn't say" {
+    for (rows, want, kind, channels) in [(HIGH, HIGH_SOUND[..], "HE-AAC", 2u8), (SIDES, SIDES_SOUND, "HE-AAC v2", 1)] {
+        let d = korotkoff.aac.decoder(setup(2, channels))?
+        assert d.info.kind == "AAC" && d.info.format.rate == 16000 && d.frames() == 1024
+        assert d.look(unhex(rows[0]))
+        assert d.info.kind == kind && d.info.format.rate == 32000 && d.info.format.channels == 2
+        let sound: Vec<f32> = []
+        for p in rows { let _ = d.feed(unhex(p), mut sound) }
+        assert near(sound, want)
+    }
+}
+
+test "a look from the middle finds both sides, and leaves no trace" {
+    let d = korotkoff.aac.decoder(setup(2, 1))?
+    let at: u64 = 1
+    while at < SIDES.len() && !d.look(unhex(SIDES[at])) { at += 1 }
+    assert at < SIDES.len() && d.info.kind == "HE-AAC v2"
+    // Plain AAC stays that, and sounds as it would without.
+    let (plain, other) = (korotkoff.aac.decoder(setup(2, 1))?, korotkoff.aac.decoder(setup(2, 1))?)
+    let (a, b): (Vec<f32>, Vec<f32>) = ([], [])
+    let quiet: [u8] = [0x01u8, 0x40, 0x20, 0x07]
+    let _ = plain.look(quiet)
+    assert plain.info.kind == "AAC" && plain.info.format.rate == 16000 && plain.frames() == 1024
+    for x in [quiet, quiet] { let _ = plain.feed(x, mut a); let _ = other.feed(x, mut b) }
+    assert a.len() == 2048 && a == b
+}
+
+test "without a look it's as told, and dull" {
+    let d = korotkoff.aac.decoder(setup(2, 2))?
+    let sound: Vec<f32> = []
+    assert d.feed(unhex(HIGH[0]), mut sound) == 1024 && d.dull && d.info.format.rate == 16000
+}
+
+test "after a cut it starts anew" {
+    let d = korotkoff.aac.decoder(setup(5, 2))?
+    let (once, again): (Vec<f32>, Vec<f32>) = ([], [])
+    for p in HIGH { let _ = d.feed(unhex(p), mut once) }
+    d.cut()
+    for p in HIGH { let _ = d.feed(unhex(p), mut again) }
+    for i in 0..once.len() { assert std.f32.abs(once[i] - again[i]) < 0.02 }
+}
+
+test "damage passes" {
+    for (rows, kind, channels) in [(HIGH, 5u8, 2u8), (SIDES, 29, 1)] {
+        let seed: u64 = 7
+        for turn in 0..60u64 {
+            let d = korotkoff.aac.decoder(setup(kind, channels))?
+            let sound: Vec<f32> = []
+            for p in rows {
+                let x: Vec<u8> = unhex(p)
+                for _ in 0..turn % 4 + 1 { seed = (seed * 1103515245 + 12345) & 0x7fffffff; let i: u64 = (seed >> 8) % x.len(); x[i] = x[i] ^ (1u64 << (seed >> 4 & 7)).to_u8() }
+                assert d.feed(x, mut sound) == 2048
+            }
+            for x in sound { assert x - x == 0.0 }
+        }
+    }
+}

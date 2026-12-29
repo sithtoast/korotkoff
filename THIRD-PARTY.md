@@ -46,4 +46,18 @@ Korotkoff as a whole is Copyright (c) 2026 William Holt and under the [MIT Licen
 >
 > Licensed under the Apache License, Version 2.0. Its text is in [licenses/Apache-2.0.txt](licenses/Apache-2.0.txt).
 
+`src/sbr_tables.blood` and `src/sides_tables.blood` have the code tables, the window and the noise for HE-AAC from [libxaac](https://github.com/ittiam-systems/libxaac), rearranged:
+
+> Copyright (C) 2018 The Android Open Source Project
+>
+> Originally developed and contributed by Ittiam Systems Pvt. Ltd, Bangalore
+>
+> Licensed under the Apache License, Version 2.0. Its text is in [licenses/Apache-2.0.txt](licenses/Apache-2.0.txt).
+
+`src/alac.blood` is written in Blood, and works as [Apple's own decoder](https://github.com/macosforge/alac) does, which is open under the same license:
+
+> Copyright (c) 2011 Apple Inc. All rights reserved.
+>
+> Licensed under the Apache License, Version 2.0. Its text is in [licenses/Apache-2.0.txt](licenses/Apache-2.0.txt).
+
 `src/mp3_frame.blood` follows [minimp3](https://github.com/lieff/minimp3), and `src/mp3_tables.blood` has its tables. minimp3 is in the public domain, under CC0 1.0, and asks for no notice. `src/mp2_frame.blood` uses the last stage from there.

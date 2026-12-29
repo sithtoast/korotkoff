@@ -1,0 +1,368 @@
+/// Two sides made from one channel, for AAC with very few bits (HE-AAC v2): parametric stereo.
+///
+/// A few numbers say how far to one side each band is, and how alike both sides are. To be less alike, they get
+/// some of the same sound with its echoes, once added and once taken away.
+///
+/// It leaves out what packets may say about phases, and has 20 bands where some have 34, as players may.
+namespace korotkoff.sides
+
+priv const SLOTS: u64 = 32
+/// How many bands have numbers of their own.
+priv const BINS: u64 = 20
+/// Bands once the lowest three are divided further, into ten: those up to where echoes are made with care, those with a long delay, and all.
+priv const CAREFUL: u64 = 30
+priv const LATE: u64 = 42
+priv const BANDS: u64 = 71
+
+/// How much louder one side is, in decibels.
+priv const PLACES: [f32; 8] = [0.0, 2.0, 4.0, 7.0, 10.0, 14.0, 18.0, 25.0]
+priv const PLACES_FINE: [f32; 16] = [0.0, 2.0, 4.0, 6.0, 8.0, 10.0, 13.0, 16.0, 19.0, 22.0, 25.0, 30.0, 35.0, 40.0, 45.0, 50.0]
+priv const LIKENESS: [f32; 8] = [1.0, 0.937, 0.84118, 0.60092, 0.36764, 0.0, -0.589, -1.0]
+
+/// The filters that divide the lowest bands, up to their middle.
+priv const EIGHTHS: [f32; 7] = [0.00746082949812, 0.02270420949825, 0.04546865930473, 0.07266113929591, 0.09885108575264, 0.11793710567217, 0.125]
+priv const HALVES: [f32; 7] = [0.0, 0.01899487526049, 0.0, -0.07293139167538, 0.0, 0.30596630545168, 0.5]
+
+/// Echoes: how late they are in slots, how strong, and how far they turn.
+priv const ECHOES: [u64; 3] = [3, 4, 5]
+priv const STRONG: [f32; 3] = [0.65143905753106, 0.56471812200776, 0.48954165955695]
+priv const TURNS: [f64; 3] = [0.43, 0.75, 0.347]
+
+pub struct Maker {
+    /// Whether packets have anything for it, and whether one said yet how to read that. Until then both sides are the same.
+    pub seen: bool = false,
+    pub known: bool = false,
+    priv placed: bool = false,
+    priv place_kind: u64 = 0,
+    priv finer: bool = false,
+    priv liked: bool = false,
+    priv like_kind: u64 = 0,
+    /// Another way to mix, for sides that are much alike.
+    priv turned: bool = false,
+    /// The parts of a packet: when each ends, and its numbers.
+    priv parts: u64 = 0,
+    priv ends: [u64; 5] = [0; 5],
+    priv place: Vec<i32> = std.Vec.filled(170, 0i32),
+    priv like: Vec<i32> = std.Vec.filled(170, 0i32),
+    /// How many of the divided bands have sound.
+    priv bands: u64 = 71,
+    priv place_was: [i32; 34] = [0; 34],
+    priv like_was: [i32; 34] = [0; 34],
+    priv books: Vec<korotkoff.sbr.Book> = [],
+    /// How to divide the lowest band by eight, and how much the bands turn on their way.
+    priv eighths: Vec<f32> = [],
+    priv turn: Vec<f32> = [],
+    priv echo_turn: Vec<f32> = [],
+    /// The lowest three bands of 6 slots before, 32, and 6 after.
+    priv lowest: Vec<f32> = std.Vec.filled(264, 0.0f32),
+    /// All divided bands for 14 slots before and 32 now, and the echoes for 5 before.
+    priv now: Vec<f32> = std.Vec.filled(6532, 0.0f32),
+    priv echoes: Vec<f32> = std.Vec.filled(6660, 0.0f32),
+    priv other: Vec<f32> = std.Vec.filled(4544, 0.0f32),
+    /// How loud each has been, to tell sudden sounds, which get no echoes.
+    priv peak: [f32; 20] = [0.0; 20],
+    priv loud: [f32; 20] = [0.0; 20],
+    priv fall: [f32; 20] = [0.0; 20],
+    /// How each was mixed at the end of the last part.
+    priv mix: Vec<f32> = std.Vec.filled(80, 1.0f32),
+}
+
+pub fn maker() -> Maker {
+    let m: Maker = Maker {}
+    for list in [PLACE_TIME[..], PLACE_BAND, PLACE_TIME_FINE, PLACE_BAND_FINE, LIKE_TIME, LIKE_BAND] { m.books.push(korotkoff.sbr.book(list)) }
+    for q in 0..8u64 {
+        for n in 0..13u64 {
+            let (s, c) = std.f64.sin_cos(std.f64.PI / 4.0 * (q.to_f64() + 0.5) * (n.to_f64() - 6.0))
+            let by: f32 = EIGHTHS[if n < 7 { n } else { 12 - n }]
+            m.eighths.push(c.to_f32() * by)
+            m.eighths.push(s.to_f32() * by)
+        }
+    }
+    let middles: [f64; 10] = [-3.0, -1.0, 1.0, 3.0, 5.0, 7.0, 10.0, 14.0, 18.0, 22.0]
+    for k in 0..CAREFUL {
+        let f: f64 = if k < 10 { middles[k] / 8.0 } else { k.to_f64() - 6.5 }
+        let (s, c) = std.f64.sin_cos(- std.f64.PI * 0.39 * f)
+        m.turn.push(c.to_f32())
+        m.turn.push(s.to_f32())
+        for by in TURNS {
+            let (s, c) = std.f64.sin_cos(- std.f64.PI * by * f)
+            m.echo_turn.push(c.to_f32())
+            m.echo_turn.push(s.to_f32())
+        }
+    }
+    m.cut()
+    m
+}
+
+/// Forgets the sound before.
+pub fn Maker.cut(mut m: Maker) {
+    std.slice.fill(mut m.lowest, 0.0)
+    std.slice.fill(mut m.now, 0.0)
+    std.slice.fill(mut m.echoes, 0.0)
+    m.peak = [0.0; 20]
+    m.loud = [0.0; 20]
+    m.fall = [0.0; 20]
+    std.slice.fill(mut m.mix, 0.0)
+    for k in 0..BINS { m.mix[k * 4] = 1.0; m.mix[k * 4 + 1] = 1.0 }
+    m.lose()
+}
+
+/// Stays as it was, as there's nothing new.
+pub fn Maker.lose(mut m: Maker) { m.parts = 0 }
+
+/// The bands of each kind.
+priv fn count(kind: u64) -> u64 { [10u64, 20, 34][kind] }
+
+/// Reads what a packet says, from bit `from` up to `end`.
+pub fn Maker.read(mut m: Maker, d: [u8], from: u64, end: u64) {
+    let at: u64 = from
+    m.seen = true
+    if korotkoff.bits.read(d, mut at, 1) == 1 {
+        m.known = true
+        m.placed = korotkoff.bits.read(d, mut at, 1) == 1
+        if m.placed {
+            let x: u64 = korotkoff.bits.read(d, mut at, 3)
+            if x > 5 { m.known = false; m.parts = 0; return }
+            if (x % 3 == 2) != (m.place_kind == 2) { m.place_was = [0; 34] }
+            m.place_kind = x % 3
+            m.finer = x >= 3
+        }
+        m.liked = korotkoff.bits.read(d, mut at, 1) == 1
+        if m.liked {
+            let x: u64 = korotkoff.bits.read(d, mut at, 3)
+            if x > 5 { m.known = false; m.parts = 0; return }
+            if (x % 3 == 2) != (m.like_kind == 2) { m.like_was = [0; 34] }
+            m.like_kind = x % 3
+            m.turned = x >= 3
+        }
+        // Whether phases follow, after all that's used here.
+        at += 1
+    }
+    m.parts = 0
+    if !m.known { return }
+    let own: bool = korotkoff.bits.read(d, mut at, 1) == 1
+    let n: u64 = korotkoff.bits.read(d, mut at, 2)
+    let parts: u64 = if own { n + 1 } else { [0u64, 1, 2, 4][n] }
+    for p in 0..parts { m.ends[p] = if own { korotkoff.bits.read(d, mut at, 5) + 1 } else { SLOTS * (p + 1) / parts } }
+    for p in 1..parts { if m.ends[p] <= m.ends[p - 1] { return } }
+    let (place, like) = (m.place_was, m.like_was)
+    if m.placed {
+        let (first, most) = if m.finer { (2u64, 15i32) } else { (0u64, 7i32) }
+        for p in 0..parts {
+            m.numbers(m.place_kind, first, most * 2, - most, most, mut place, d, mut at)
+            for k in 0..34u64 { m.place[p * 34 + k] = place[k] }
+        }
+    } else { std.slice.fill(mut m.place, 0); place = [0; 34] }
+    if m.liked {
+        for p in 0..parts {
+            m.numbers(m.like_kind, 4, 7, 0, 7, mut like, d, mut at)
+            for k in 0..34u64 { m.like[p * 34 + k] = like[k] }
+        }
+    } else { std.slice.fill(mut m.like, 0); like = [0; 34] }
+    if at > end { return }
+    if parts > 0 { m.place_was = place; m.like_was = like }
+    // The last goes on to the end.
+    if parts > 0 && m.ends[parts - 1] < SLOTS {
+        m.ends[parts] = SLOTS
+        for k in 0..34u64 { m.place[parts * 34 + k] = place[k]; m.like[parts * 34 + k] = like[k] }
+        parts += 1
+    }
+    m.parts = parts
+}
+
+/// Reads a number for each band. `v` has those before, and gets the new ones. With 10 bands, each is there twice.
+priv fn Maker.numbers(m: Maker, kind: u64, book: u64, zero: i32, least: i32, most: i32, mut v: [i32; 34], d: [u8], mut at: u64) {
+    let time: bool = korotkoff.bits.read(d, mut at, 1) == 1
+    let step: u64 = if kind == 0 { 2 } else { 1 }
+    let was: i32 = 0
+    for k in 0..count(kind) {
+        let x: i32 = m.books[if time { book } else { book + 1 }].next(d, mut at) - zero
+        was = std.num.clamp(x + (if time { v[k * step] } else { was }), least, most)
+        for j in 0..step { v[k * step + j] = was }
+    }
+}
+
+/// What 34 numbers make for band `k` of 20.
+priv fn merge(v: [i32], k: u64) -> i32 {
+    match k {
+        0 => (2 * v[0] + v[1]) / 3,
+        1 => (v[1] + 2 * v[2]) / 3,
+        2 => (2 * v[3] + v[4]) / 3,
+        3 => (v[4] + 2 * v[5]) / 3,
+        4 | 5 => (v[k * 2 - 2] + v[k * 2 - 1]) / 2,
+        6 | 7 => v[k + 4],
+        8 | 9 => (v[k * 2 - 4] + v[k * 2 - 3]) / 2,
+        10 | 11 | 12 | 13 => v[k + 6],
+        14 | 15 | 16 | 17 => (v[k * 2 - 8] + v[k * 2 - 7]) / 2,
+        18 => (v[28] + v[29] + v[30] + v[31]) / 4,
+        _ => (v[32] + v[33]) / 2,
+    }
+}
+
+/// Which numbers a divided band goes by.
+priv fn bin(k: u64) -> u64 {
+    if k < 10 { return [1u64, 0, 0, 1, 2, 3, 4, 5, 6, 7][k] }
+    let q: u64 = k - 7
+    if q < 9 { q + 5 } else if q < 11 { 14 } else if q < 14 { 15 } else if q < 18 { 16 } else if q < 23 { 17 } else if q < 35 { 18 } else { 19 }
+}
+
+/// How much of the channel, and of its echoes, goes to each side: left, right, left's echoes and right's.
+priv fn Maker.shares(m: Maker, place: i32, like: i32) -> [f32; 4] {
+    // Those from before may have had finer steps.
+    let size: u64 = std.num.min(std.num.max(place, - place).to_u64(), if m.finer { 15 } else { 7 })
+    let far: f32 = if m.finer { PLACES_FINE[size] } else { PLACES[size] }
+    let c: f32 = std.f32.pow(10.0, (if place < 0 { - far } else { far }) / 20.0)
+    let same: f32 = LIKENESS[like.to_u64()]
+    let root: f32 = 1.41421356
+    if m.turned {
+        same = std.f32.max(same, 0.05)
+        let a: f32 = 0.5 * std.f32.atan2(2.0 * c * same, c * c - 1.0)
+        if a < 0.0 { a += std.f32.PI / 2.0 }
+        let u: f32 = c + 1.0 / c
+        let v: f32 = std.f32.sqrt(std.f32.max(1.0 + (4.0 * same * same - 4.0) / (u * u), 0.0))
+        let b: f32 = std.f32.atan(std.f32.sqrt((1.0 - v) / (1.0 + v)))
+        return [root * std.f32.cos(a) * std.f32.cos(b), root * std.f32.sin(a) * std.f32.cos(b), - root * std.f32.sin(a) * std.f32.sin(b), root * std.f32.cos(a) * std.f32.sin(b)]
+    }
+    let right: f32 = root / std.f32.sqrt(1.0 + c * c)
+    let left: f32 = c * right
+    let a: f32 = 0.5 * std.f32.acos(same)
+    let b: f32 = a * (right - left) / root
+    [left * std.f32.cos(a + b), right * std.f32.cos(b - a), left * std.f32.sin(a + b), right * std.f32.sin(b - a)]
+}
+
+/// Makes the right side in `y` from the channel in `x`, which becomes the left one. Both have 64 bands for each slot, and `x` has
+/// 6 slots more of the lowest. From band `top` on there's nothing, but for what the packet before still has there, up to `was`. Older echoes stop there.
+pub fn Maker.split(mut m: Maker, mut x: [f32], mut y: [f32], top: u64, was: u64) {
+    let bands: u64 = std.num.clamp(top + 7, 10, BANDS)
+    if top < was {
+        std.slice.fill(mut m.now[bands * 92..], 0.0)
+        for e in 0..3u64 { for k in std.num.min(bands, CAREFUL)..CAREFUL { std.slice.fill(mut m.echoes[(e * CAREFUL + k) * 74..(e * CAREFUL + k + 1) * 74], 0.0) } }
+    }
+    m.bands = std.num.clamp(std.num.max(top, was) + 7, 10, BANDS)
+    m.divide(x)
+    m.echo()
+    m.blend(mut x, mut y)
+}
+
+/// Divides the lowest band by six and the next two by two. The others stay as they are.
+@overflow(wrap)
+priv fn Maker.divide(mut m: Maker, x: [f32]) {
+    for q in 0..3u64 {
+        for i in 0..12u64 { m.lowest[q * 88 + i] = m.lowest[q * 88 + 64 + i] }
+        for t in 0..SLOTS + 6 { for j in 0..2u64 { m.lowest[q * 88 + (6 + t) * 2 + j] = x[(t * 64 + q) * 2 + j] } }
+    }
+    for k in 0..m.bands { for i in 0..28u64 { m.now[k * 92 + i] = m.now[k * 92 + 64 + i] } }
+    for t in 0..SLOTS {
+        let o: u64 = (14 + t) * 2
+        for q in 0..8u64 {
+            let (re, im) = (0.0f32, 0.0f32)
+            for n in 0..13u64 {
+                let (a, b) = (m.lowest[(t + 12 - n) * 2], m.lowest[(t + 12 - n) * 2 + 1])
+                let (c, s) = (m.eighths[(q * 13 + n) * 2], m.eighths[(q * 13 + n) * 2 + 1])
+                re += a * c - b * s
+                im += a * s + b * c
+            }
+            // Four of them go together, two and two.
+            let to: u64 = [2u64, 3, 4, 5, 5, 4, 0, 1][q]
+            if q == 4 || q == 5 { m.now[to * 92 + o] += re; m.now[to * 92 + o + 1] += im } else { m.now[to * 92 + o] = re; m.now[to * 92 + o + 1] = im }
+        }
+        for q in 1..3u64 {
+            for j in 0..2u64 {
+                let (mid, rest) = (0.0f32, 0.0f32)
+                for n in 0..13u64 {
+                    let v: f32 = m.lowest[q * 88 + (t + 12 - n) * 2 + j] * HALVES[if n < 7 { n } else { 12 - n }]
+                    if n == 6 { mid = v } else { rest += v }
+                }
+                // In every other band, high and low are the other way round.
+                m.now[(4 + 2 * q) * 92 + o + j] = if q == 1 { mid - rest } else { mid + rest }
+                m.now[(5 + 2 * q) * 92 + o + j] = if q == 1 { mid + rest } else { mid - rest }
+            }
+        }
+        for k in 10..m.bands { for j in 0..2u64 { m.now[k * 92 + o + j] = x[(t * 64 + k - 7) * 2 + j] } }
+    }
+}
+
+/// Makes the echoes, in `other`.
+@overflow(wrap)
+priv fn Maker.echo(mut m: Maker) {
+    // Sudden sounds would smear.
+    let much: Vec<f32> = std.Vec.filled(BINS * SLOTS, 0.0f32)
+    for k in 0..m.bands {
+        let b: u64 = bin(k)
+        for t in 0..SLOTS { let o: u64 = k * 92 + (14 + t) * 2; much[b * SLOTS + t] += m.now[o] * m.now[o] + m.now[o + 1] * m.now[o + 1] }
+    }
+    for b in 0..BINS {
+        for t in 0..SLOTS {
+            let x: f32 = much[b * SLOTS + t]
+            m.peak[b] = std.f32.max(m.peak[b] * 0.76592833836465, x)
+            m.loud[b] += 0.25 * (x - m.loud[b])
+            m.fall[b] += 0.25 * (m.peak[b] - x - m.fall[b])
+            much[b * SLOTS + t] = if 1.5 * m.fall[b] > m.loud[b] { m.loud[b] / (1.5 * m.fall[b]) } else { 1.0 }
+        }
+    }
+    for i in 0..3 * CAREFUL { for j in 0..10u64 { m.echoes[i * 74 + j] = m.echoes[i * 74 + 64 + j] } }
+    for k in 0..m.bands {
+        let b: u64 = bin(k)
+        let late: u64 = if k < CAREFUL { 2 } else if k < LATE { 14 } else { 1 }
+        let weak: f32 = if k <= 10 { 1.0 } else { std.f32.max(1.0 - 0.05 * (k - 10).to_f32(), 0.0) }
+        for t in 0..SLOTS {
+            let from: u64 = k * 92 + (14 + t - late) * 2
+            let (re, im) = (m.now[from], m.now[from + 1])
+            if k < CAREFUL {
+                let (c, s) = (m.turn[2 * k], m.turn[2 * k + 1])
+                let x: f32 = re * c - im * s
+                im = re * s + im * c
+                re = x
+                for e in 0..3u64 {
+                    let row: u64 = (e * CAREFUL + k) * 74
+                    let was: u64 = row + (5 + t - ECHOES[e]) * 2
+                    let (c, s) = (m.echo_turn[(k * 3 + e) * 2], m.echo_turn[(k * 3 + e) * 2 + 1])
+                    let by: f32 = STRONG[e] * weak
+                    let a: f32 = m.echoes[was] * c - m.echoes[was + 1] * s - by * re
+                    let b: f32 = m.echoes[was] * s + m.echoes[was + 1] * c - by * im
+                    m.echoes[row + (5 + t) * 2] = re + by * a
+                    m.echoes[row + (5 + t) * 2 + 1] = im + by * b
+                    re = a
+                    im = b
+                }
+            }
+            let by: f32 = much[b * SLOTS + t]
+            m.other[(k * SLOTS + t) * 2] = re * by
+            m.other[(k * SLOTS + t) * 2 + 1] = im * by
+        }
+    }
+}
+
+/// Mixes the channel and its echoes into both sides. How much changes evenly over each part.
+@overflow(wrap)
+priv fn Maker.blend(mut m: Maker, mut x: [f32], mut y: [f32]) {
+    std.slice.fill(mut y, 0.0)
+    for t in 0..SLOTS { std.slice.fill(mut x[t * 128..t * 128 + 6], 0.0) }
+    let parts: u64 = std.num.max(m.parts, 1)
+    let from: u64 = 0
+    for p in 0..parts {
+        let to: u64 = if m.parts == 0 { SLOTS } else { m.ends[p] }
+        let place: [i32] = if m.parts == 0 { m.place_was[..] } else { m.place[p * 34..p * 34 + 34] }
+        let like: [i32] = if m.parts == 0 { m.like_was[..] } else { m.like[p * 34..p * 34 + 34] }
+        let step: [[f32; 4]; 20] = [[0.0; 4]; 20]
+        for b in 0..BINS {
+            let next: [f32; 4] = m.shares(if m.place_kind == 2 { merge(place, b) } else { place[b] }, if m.like_kind == 2 { merge(like, b) } else { like[b] })
+            for i in 0..4u64 { step[b][i] = (next[i] - m.mix[b * 4 + i]) / (to - from).to_f32() }
+        }
+        for t in from..to {
+            for b in 0..BINS { for i in 0..4u64 { m.mix[b * 4 + i] += step[b][i] } }
+            for k in 0..m.bands {
+                let b: u64 = bin(k) * 4
+                let q: u64 = if k < 6 { 0 } else if k < 10 { k / 2 - 2 } else { k - 7 }
+                for j in 0..2u64 {
+                    let (own, echo) = (m.now[k * 92 + (14 + t) * 2 + j], m.other[(k * SLOTS + t) * 2 + j])
+                    let o: u64 = (t * 64 + q) * 2 + j
+                    let (l, r) = (m.mix[b] * own + m.mix[b + 2] * echo, m.mix[b + 1] * own + m.mix[b + 3] * echo)
+                    if q < 3 { x[o] += l; y[o] += r } else { x[o] = l; y[o] = r }
+                }
+            }
+        }
+        from = to
+    }
+    m.parts = 0
+}
