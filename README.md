@@ -1,6 +1,6 @@
 # Korotkoff
 
-Sound in [Blood](https://blood-lang.org) alone: it decodes what music and films have. There's no C and no FFmpeg in it, it calls nothing of the system, and it needs no permissions. It's named after the sounds that are heard when taking blood pressure.
+Sound in [Blood](https://blood-lang.org) alone: it decodes what music and films have, and encodes AAC. There's no C and no FFmpeg in it, it calls nothing of the system, and it needs no permissions. It's named after the sounds that are heard when taking blood pressure.
 
 | | From a film, packet by packet | From a file of its own |
 |---|---|---|
@@ -19,7 +19,7 @@ DTS and TrueHD are in a package of their own, [`korotkoff_lgpl`](https://github.
 It needs Blood 0.0.22. To add it to a package of yours:
 
 ```sh
-blood pkg add github:sithtoast/korotkoff@v0.3.0
+blood pkg add github:sithtoast/korotkoff@v0.4.0
 ```
 
 ## Files
@@ -59,6 +59,24 @@ for p in packets { let frames = d.feed(p, mut sound) }
 - Call `cut` after a jump. ALAC and FLAC have none, as each of their packets stands by itself. The first packets after a jump fade in, so begin a little earlier.
 - Whatever fails says why, as a sentence: `korotkoff.pcm.Error`.
 
+## AAC from sound
+
+```blood
+let e = korotkoff.aac.encoder(48000, 2, 160000)?
+let packets: Vec<std.bytes.Bytes> = []
+e.feed(sound, mut packets)
+e.finish(mut packets)
+```
+
+- It takes the rate, one or two channels, and the bits a second, which it stays below in the long run. `feed` takes any amount of sound, and adds the packets that are ready.
+- Each packet has 1024 frames. The first one's sound begins `korotkoff.aac.LEAD` (1024) frames before what went in.
+- `e.setup` is what MP4 needs to know (`AudioSpecificConfig`), and `e.header(n)` goes in front of a packet of `n` bytes where there's no such place: ADTS, for `.aac` files and MPEG-TS.
+- It uses long and short blocks, sums and differences of two channels, and a guess at what the ear doesn't notice. It doesn't use the format's filters against early noise (TNS), nor its made-up noise and shared high tones for low rates.
+
+By my own measure of audible noise, over 11 short pieces of music, speech and noise, it's about even with Apple's encoder at 160 and 128 kbit/s and better than libavcodec's, on somewhat fewer bits than both. That's a calculation, not a listening test. Two minutes of stereo take half a second on an M5 Pro.
+
+`blood build korotkoff.examples.encode.main -o build/encode` makes a program for files: `build/encode song.flac song.aac 160000`.
+
 ## What it can't do
 
 - The rarer kinds of AAC: Main, LTP, xHE-AAC and those for broadcasting and calls.
@@ -67,11 +85,11 @@ for p in packets { let frames = d.feed(p, mut sound) }
 - What E-AC-3 does against the hiss before sudden sounds.
 - More than 8 channels, or FLAC with more than 24 bits.
 - MP1, MP2 in "free format", and the extra channels that MPEG-2 can add to MP2: it plays the two that are for everyone.
-- Encode.
+- Encode anything but AAC (Low Complexity) with one or two channels.
 
 ## Tests
 
-`blood test`. The decoders come from [Bloodamp](https://github.com/sithtoast/bloodamp), which has compared them with libFLAC, LAME, mpg123, libvorbis, libopus and libavcodec. ALAC gives back the same samples that went into FFmpeg's and Apple's own encoders. MP2 and the high tones of AAC were added here. `test/mp2_test.py` and `test/aac_test.py` compare them with libavcodec, also in ways to write them that no encoder at hand uses. Where libavcodec is off, after smoothing of the high tones starts again, Apple's decoder agrees with this one.
+`blood test`. The decoders come from [Bloodamp](https://github.com/sithtoast/bloodamp), which has compared them with libFLAC, LAME, mpg123, libvorbis, libopus and libavcodec. ALAC gives back the same samples that went into FFmpeg's and Apple's own encoders. MP2 and the high tones of AAC were added here. `test/mp2_test.py` and `test/aac_test.py` compare them with libavcodec, also in ways to write them that no encoder at hand uses. Where libavcodec is off, after smoothing of the high tones starts again, Apple's decoder agrees with this one. `test/encode_test.py` encodes all kinds of sound to AAC at every rate, and has libavcodec and Apple's decoder decode it.
 
 ## Licence
 

@@ -77,6 +77,34 @@ pub fn inverse(mut t: Turn, x: [f32], mut out: [f32]) {
     }
 }
 
+/// The MDCT: a whole block of sound, already faded in and out, becomes half as many frequencies.
+@overflow(wrap)
+pub fn forward(mut t: Turn, x: [f32], mut out: [f32]) {
+    let half: u64 = t.size / 2
+    let quarter: u64 = t.size / 4
+    let eighth: u64 = t.size / 8
+    for k in 0..quarter {
+        // The block's outer quarters are folded onto the inner ones.
+        let (i, j) = (2 * k, half - 1 - 2 * k)
+        let a: f32 = if k < eighth { - x[quarter * 3 - 1 - i] - x[quarter * 3 + i] } else { x[i - quarter] - x[quarter * 3 - 1 - i] }
+        let b: f32 = if j < quarter { - x[quarter * 3 - 1 - j] - x[quarter * 3 + j] } else { x[j - quarter] - x[quarter * 3 - 1 - j] }
+        let c: f32 = t.twist[2 * k]
+        let s: f32 = t.twist[2 * k + 1]
+        let to: u64 = t.swap[k].to_u64() * 2
+        t.z[to] = a * c + b * s
+        t.z[to + 1] = a * s - b * c
+    }
+    fourier(t.roots, mut t.z, quarter)
+    for k in 0..quarter {
+        let re: f32 = t.z[2 * k]
+        let im: f32 = t.z[2 * k + 1]
+        let c: f32 = t.twist[2 * k]
+        let s: f32 = t.twist[2 * k + 1]
+        out[2 * k] = re * c - im * s
+        out[half - 1 - 2 * k] = re * s + im * c
+    }
+}
+
 /// A fast Fourier transform of `n` complex numbers, already in bit-reversed order.
 @overflow(wrap)
 priv fn fourier(roots: [f32], mut z: [f32], n: u64) {

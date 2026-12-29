@@ -1,0 +1,770 @@
+/// AAC the other way: turns sound into packets of the plain kind (Low Complexity), with one or two channels.
+///
+/// A packet has 1024 samples, as frequencies. For each band of them there's a guess at how much noise the ear won't notice, as
+/// what's louder nearby covers it. The frequencies are then rounded as coarsely as that allows. If it still takes too many bits,
+/// all bands get more noise, the quiet ones first, until it fits.
+namespace korotkoff.aac
+
+/// The first packet's sound begins this much before the first sample that went in. All that comes before is silent.
+pub const LEAD: u64 = 1024
+
+/// Samples from the start of a block to where the search for sudden sounds in the next one begins.
+priv const AHEAD: u64 = 1536
+/// Samples that have to be there to make a block.
+priv const NEEDED: u64 = 2560
+/// A decoder has room for so many bits of each channel.
+priv const ROOM: u64 = 6144
+/// The most that a number in a packet can be.
+priv const LARGEST: f32 = 8190.0
+/// Rounding goes up from here on, not from a half, as smaller numbers are more common and cheaper.
+priv const ROUND: f32 = 0.36
+/// If there are bits left, the noise goes further down than it has to: by so many times 10 dB.
+priv const CLEANEST: f32 = -2.0
+priv const NEVER: f32 = -9.0
+/// Books of codes for frequencies, and the one for none.
+priv const KINDS: u64 = 12
+priv const COSTLY: u32 = 1_000_000
+
+/// What's known beforehand about the bands of long or short blocks.
+priv struct Bands {
+    /// Where each band starts, and after the last one its end.
+    at: Vec<u64> = [],
+    /// How much of a band's noise cover reaches it from the band below, and from the one above.
+    up: Vec<f32> = [],
+    down: Vec<f32> = [],
+    /// What nobody hears, even with nothing around it.
+    quiet: Vec<f32> = [],
+}
+
+/// One channel on its way into a packet. Its bands are one after the other here, with the short blocks of a group together.
+priv struct Voice {
+    /// Samples that wait, the first of them already used once.
+    sound: Vec<f32> = std.Vec.filled(1024, 0.0f32),
+    /// To find sudden sounds: a filter that leaves out low tones, and how loud it has been lately.
+    before: f32 = 0.0,
+    high: f32 = 0.0,
+    lately: f32 = 0.0,
+    lines: Vec<f32> = std.Vec.filled(1024, 0.0f32),
+    /// The same to 3/4, which is what's rounded.
+    bent: Vec<f32> = std.Vec.filled(1024, 0.0f32),
+    /// For each band: its energy, the noise that's allowed, the noise allowed in the last long block, and a sum that says how
+    /// much noise rounding makes.
+    energy: Vec<f32> = std.Vec.filled(128, 0.0f32),
+    allowed: Vec<f32> = std.Vec.filled(128, 0.0f32),
+    last: Vec<f32> = [],
+    form: Vec<f32> = std.Vec.filled(128, 0.0f32),
+    /// For each band, how coarse the rounding may get, and must be.
+    finest: Vec<i32> = std.Vec.filled(128, 0i32),
+    levels: Vec<i32> = std.Vec.filled(128, 0i32),
+    /// The rounded numbers without their signs, and each band's largest.
+    whole: Vec<u32> = std.Vec.filled(1024, 0u32),
+    peak: Vec<u32> = std.Vec.filled(128, 0u32),
+    books: Vec<u8> = std.Vec.filled(128, 0u8),
+}
+
+/// Bits from the top of each byte down.
+priv struct Writer { out: std.bytes.Bytes = std.bytes.Bytes.new(), rest: u64 = 0, n: u64 = 0 }
+
+@inline(always) @overflow(wrap)
+priv fn Writer.put(mut w: Writer, v: u32, bits: u64) {
+    w.rest = w.rest << bits | v.to_u64()
+    w.n += bits
+    while w.n >= 8 { w.n -= 8; w.out.push_byte((w.rest >> w.n & 255).to_u8()) }
+}
+
+pub struct Encoder {
+    /// What a file or stream has to say about its sound: the `AudioSpecificConfig`.
+    pub setup: Vec<u8>,
+    priv rate: u64,
+    /// Bits for a packet, in the long run, and how many were left over so far.
+    priv usual: u64,
+    priv saved: u64,
+    /// How much there was to say in a packet lately.
+    priv talk: f32 = 0.0,
+    /// How much noise was added everywhere the last time.
+    priv more: f32 = 20.0,
+    priv voices: Vec<Voice>,
+    priv long: Bands,
+    priv short: Bands,
+    priv turns: [korotkoff.vorbis.Turn; 2],
+    priv slopes: [Vec<f32>; 2],
+    /// The kind of the last block, and whether something sudden is in the next one.
+    priv was: u8 = 0,
+    priv sudden: bool = false,
+    priv begun: bool = false,
+    /// The block at hand: its kind, its groups of short ones, and where each of its bands starts.
+    priv layout: Layout = Layout {},
+    priv at: Vec<u64> = [],
+    /// Which bands have the sum and the difference of two channels instead of them.
+    priv mixed: Vec<bool> = std.Vec.filled(128, false),
+    /// For each level, what to multiply with before rounding, and after.
+    priv steps: Vec<f32> = [],
+    priv sizes: Vec<f32> = [],
+    priv powers: Vec<f32> = [],
+    /// The bits of each code, a run of 289 for each book.
+    priv costs: Vec<u8> = [],
+    priv block: Vec<f32> = std.Vec.filled(2048, 0.0f32),
+    priv turned: Vec<f32> = std.Vec.filled(1024, 0.0f32),
+    /// For each band, what the best way to there costs if it ends in a book, and the book before that.
+    priv ways: Vec<u32> = std.Vec.filled(1536, 0u32),
+    priv from: Vec<u8> = std.Vec.filled(1536, 0u8),
+}
+
+/// Makes an encoder for `bits` a second. 128,000 are enough for two channels at 48 kHz, and 64,000 for one.
+pub fn encoder(rate: u32, channels: u32, bits: u32) -> Encoder fails { korotkoff.pcm.Error } {
+    let index: u64 = 13
+    for i in 0..13u64 { if RATES[i] == rate { index = i } }
+    if index == 13 { fail korotkoff.pcm.Error { why: "AAC can't have $rate samples a second" } }
+    if channels == 0 || channels > 2 { fail korotkoff.pcm.Error { why: "it can only make AAC with one or two channels, and not $channels" } }
+    let usual: u64 = std.num.clamp(bits.to_u64() * 1024 / rate.to_u64(), 400, ROOM * channels.to_u64())
+    let about: u32 = 2 << 11 | index.to_u32() << 7 | channels << 3
+    // With few bits, high tones take too much from the others.
+    let each: f32 = usual.to_f32() / channels.to_f32() * 48.0 / 1024.0 * std.f32.min(rate.to_f32() / 48000.0, 1.0)
+    let top: f32 = if each >= 60.0 { 20000.0 } else if each >= 46.0 { 17000.0 } else if each >= 30.0 { 14500.0 } else { 11000.0 }
+    let voices: Vec<Voice> = []
+    for _ in 0..channels { voices.push(Voice {}) }
+    let e: Encoder = Encoder {
+        setup: [(about >> 8).to_u8(), (about & 255).to_u8()], rate: index, usual, saved: ROOM * channels.to_u64() - usual, voices,
+        long: bands(index, false, top), short: bands(index, true, top),
+        turns: [korotkoff.vorbis.turn(2048), korotkoff.vorbis.turn(256)],
+        slopes: [steep(1024, 4.0), steep(128, 6.0)],
+    }
+    for i in 0..256 {
+        e.steps.push(std.f64.pow(2.0, (100.0 - i.to_f64()) * 3.0 / 16.0).to_f32())
+        e.sizes.push(std.f64.pow(2.0, (i.to_f64() - 100.0) / 4.0).to_f32())
+    }
+    for i in 0..8192 { e.powers.push(std.f64.pow(i.to_f64(), 4.0 / 3.0).to_f32()) }
+    for n in 0..KINDS {
+        for i in 0..289u64 { e.costs.push(if n > 0 && i < BOOKS[n + 1] - BOOKS[n] { LENGTHS[BOOKS[n] + i] } else { 0 }) }
+    }
+    e
+}
+
+/// How high a tone is to the ear, in Bark.
+priv fn height(f: f64) -> f64 { 13.0 * std.f64.atan(0.00076 * f) + 3.5 * std.f64.atan((f / 7500.0) * (f / 7500.0)) }
+
+priv fn bands(rate: u64, short: bool, top: f32) -> Bands {
+    let b: Bands = Bands {}
+    let lines: f64 = if short { 128.0 } else { 1024.0 }
+    let wide: f64 = RATES[rate].to_f64() / 2.0 / lines
+    let count: u64 = if short { SHORT_COUNT[rate] } else { LONG_COUNT[rate] }
+    for i in 0..count {
+        if edge(rate, short, i).to_f64() * wide >= top.to_f64() { break }
+        b.at.push(edge(rate, short, i))
+    }
+    let n: u64 = b.at.len()
+    b.at.push(edge(rate, short, n))
+    let last: f64 = 0.0
+    for i in 0..n {
+        let from: f64 = b.at[i].to_f64() * wide
+        let to: f64 = b.at[i + 1].to_f64() * wide
+        let middle: f64 = height((from + to) / 2.0)
+        let apart: f64 = middle - last
+        last = middle
+        // Cover reaches far up and less far down.
+        b.up.push(std.f64.pow(10.0, - apart * (if short { 2.0 } else { 1.2 })).to_f32())
+        b.down.push(std.f64.pow(10.0, - apart * 3.0).to_f32())
+        // The quietest tone that can be heard at each height, if the loudest there can be is as loud as 96 dB.
+        let least: f64 = 200.0
+        for k in 0..5 {
+            let f: f64 = std.f64.max(from + (to - from) * k.to_f64() / 4.0, 20.0) / 1000.0
+            let x: f64 = 3.64 * std.f64.pow(f, -0.8) - 6.5 * std.f64.exp(-0.6 * (f - 3.3) * (f - 3.3)) + 0.001 * f * f * f * f
+            least = std.f64.min(least, x)
+        }
+        let size: f64 = 32768.0 * std.f64.pow(10.0, (std.f64.min(least, 60.0) - 96.0) / 20.0)
+        b.quiet.push((size * size * lines * lines).to_f32())
+    }
+    b.down.push(0.0)
+    b
+}
+
+/// Takes sound, with the channels in turn and from -1 to 1, and adds the packets that are ready to `out`. Any amount will do.
+pub fn Encoder.feed(mut e: Encoder, sound: [f32], mut out: Vec<std.bytes.Bytes>) {
+    let n: u64 = e.voices.len()
+    for c in 0..n {
+        let i: u64 = c
+        while i < sound.len() / n * n { let x: f32 = sound[i]; e.voices[c].sound.push(if x == x { std.f32.clamp(x, -1.0, 1.0) * 32768.0 } else { 0.0 }); i += n }
+    }
+    let done: u64 = 0
+    while e.voices[0].sound.len() >= done + NEEDED { out.push(e.packet(done)); done += FRAMES }
+    if done == 0 { return }
+    for v in mut e.voices {
+        let left: u64 = v.sound.len() - done
+        for i in 0..left { v.sound[i] = v.sound[i + done] }
+        v.sound.truncate(left)
+    }
+}
+
+/// Makes packets of what's left, with silence after it. A decoder then has all that went in.
+pub fn Encoder.finish(mut e: Encoder, mut out: Vec<std.bytes.Bytes>) {
+    // The last block has to begin where the sound ends, or later.
+    let there: u64 = e.voices[0].sound.len()
+    let quiet: Vec<f32> = std.Vec.filled(((there - 1) / FRAMES * FRAMES + NEEDED - there) * e.voices.len(), 0.0f32)
+    e.feed(quiet, mut out)
+}
+
+/// What goes in front of a packet of `size` bytes in a plain `.aac` file or in MPEG-TS, which have no `setup`: an ADTS header.
+pub fn Encoder.header(e: Encoder, size: u64) -> [u8; 7] {
+    let all: u32 = size.to_u32() + 7
+    let channels: u32 = e.voices.len().to_u32()
+    [255, 241, (1u32 << 6 | e.rate.to_u32() << 2 | channels >> 2).to_u8(), ((channels & 3) << 6 | all >> 11).to_u8(), (all >> 3 & 255).to_u8(), ((all & 7) << 5 | 31).to_u8(), 252]
+}
+
+/// Makes a packet of the block that starts at sample `from` of what's waiting.
+priv fn Encoder.packet(mut e: Encoder, from: u64) -> std.bytes.Bytes {
+    let two: bool = e.voices.len() == 2
+    if !e.begun { for v in mut e.voices { if listen(mut v, from + AHEAD - FRAMES) { e.sudden = true } }; e.begun = true }
+    let now: bool = e.sudden
+    e.sudden = false
+    for v in mut e.voices { if listen(mut v, from + AHEAD) { e.sudden = true } }
+    // A long block needs one that leads over to short ones, and one that leads back.
+    let kind: u8 = if now || e.was == EIGHT && e.sudden { EIGHT } else if e.sudden { STARTING } else if e.was == EIGHT { STOPPING } else { LONG }
+    e.layout = Layout { kind, steep: true }
+    for c in 0..e.voices.len() { e.turn(c, from, kind) }
+    e.was = kind
+    e.arrange()
+    for c in 0..e.voices.len() { e.judge(c) }
+    if two { e.mix() }
+
+    let talk: f32 = 0.0
+    for v in e.voices {
+        for b in 0..e.at.len() - 1 { if v.energy[b] > v.allowed[b] { talk += (e.at[b + 1] - e.at[b]).to_f32() * std.f32.log2(v.energy[b] / v.allowed[b]) } }
+    }
+    if e.talk == 0.0 { e.talk = talk }
+    // A packet with more to say gets more bits, as long as there are some left from before.
+    let part: f32 = std.f32.clamp(talk / std.f32.max(e.talk, 1.0), 0.9, 2.5)
+    e.talk += (talk - e.talk) * 0.05
+    let limit: u64 = std.num.min(std.num.min((e.usual.to_f32() * part).to_u64(), e.usual + e.saved * 4 / 5), ROOM * e.voices.len())
+    let w: Writer = e.fit(limit)
+    let out: std.bytes.Bytes = std.mem.replace(mut w.out, std.bytes.Bytes.new())
+    e.saved = std.num.min(e.saved + e.usual - std.num.min(out.len() * 8, e.saved + e.usual), ROOM * e.voices.len() - e.usual)
+    out
+}
+
+/// Whether something sudden is in the 1024 samples from `from` on. It would be heard before it begins if all of a long block
+/// were rounded alike.
+@overflow(wrap)
+priv fn listen(mut v: Voice, from: u64) -> bool {
+    let found: bool = false
+    for w in 0..8u64 {
+        let sum: f32 = 0.0
+        for x in v.sound[from + w * 128..from + w * 128 + 128] {
+            v.high = 0.7548 * (x - v.before) + 0.5095 * v.high
+            v.before = x
+            sum += v.high * v.high
+        }
+        if sum > 10.0 * v.lately && sum > 1.0e6 { found = true }
+        v.lately = 0.7 * v.lately + 0.3 * sum
+    }
+    found
+}
+
+/// Turns a block of a channel into frequencies.
+@overflow(wrap)
+priv fn Encoder.turn(mut e: Encoder, c: u64, from: u64, kind: u8) {
+    let x: [f32] = e.voices[c].sound[from..from + 2048]
+    if kind != EIGHT {
+        for i in 0..1024u64 {
+            let up: f32 = if kind != STOPPING { e.slopes[0][i] } else if i < 448 { 0.0 } else if i < 576 { e.slopes[1][i - 448] } else { 1.0 }
+            let down: f32 = if kind != STARTING { e.slopes[0][1023 - i] } else if i < 448 { 1.0 } else if i < 576 { e.slopes[1][575 - i] } else { 0.0 }
+            e.block[i] = x[i] * up * 2.0
+            e.block[1024 + i] = x[1024 + i] * down * 2.0
+        }
+        korotkoff.vorbis.forward(mut e.turns[0], e.block, mut e.voices[c].lines)
+        return
+    }
+    for w in 0..8u64 {
+        for i in 0..128u64 {
+            e.block[i] = x[448 + w * 128 + i] * e.slopes[1][i] * 2.0
+            e.block[128 + i] = x[576 + w * 128 + i] * e.slopes[1][127 - i] * 2.0
+        }
+        korotkoff.vorbis.forward(mut e.turns[1], e.block[0..256], mut e.voices[c].lines[w * 128..w * 128 + 128])
+    }
+}
+
+/// Puts short blocks that are about as loud into groups, which share their levels, and each group's bands next to each other.
+priv fn Encoder.arrange(mut e: Encoder) {
+    e.at.clear()
+    if e.layout.kind != EIGHT {
+        e.layout.bands = e.long.quiet.len()
+        for x in e.long.at { e.at.push(x) }
+        return
+    }
+    e.layout.bands = e.short.quiet.len()
+    let sums: [f32; 8] = [0.0; 8]
+    for w in 0..8u64 { for v in e.voices { for x in v.lines[w * 128 + 4..w * 128 + 128] { sums[w] += x * x } } }
+    let first: f32 = sums[0] + 1.0e6
+    for w in 1..8u64 {
+        let x: f32 = sums[w] + 1.0e6
+        if x < first * 3.0 && x * 3.0 > first { e.layout.sizes[e.layout.groups - 1] += 1 } else { e.layout.sizes[e.layout.groups] = 1; e.layout.groups += 1; first = x }
+    }
+    for c in 0..e.voices.len() {
+        let to: u64 = 0
+        let start: u64 = 0
+        for g in 0..e.layout.groups {
+            for b in 0..e.layout.bands {
+                if c == 0 { e.at.push(to) }
+                for w in start..start + e.layout.sizes[g] {
+                    for i in e.short.at[b]..e.short.at[b + 1] { e.turned[to] = e.voices[c].lines[w * 128 + i]; to += 1 }
+                }
+            }
+            start += e.layout.sizes[g]
+        }
+        if c == 0 { e.at.push(to) }
+        let _ = std.slice.copy_from(mut e.voices[c].lines[0..to], e.turned[0..to])
+    }
+}
+
+/// Finds out how loud each band is, and how much noise nobody would hear in it.
+@overflow(wrap)
+priv fn Encoder.judge(mut e: Encoder, c: u64) {
+    let short: bool = e.layout.kind == EIGHT
+    let n: u64 = e.layout.bands
+    for g in 0..e.layout.groups {
+        let size: f32 = e.layout.sizes[g].to_f32()
+        for b in g * n..g * n + n {
+            let sum: f32 = 0.0
+            for x in e.voices[c].lines[e.at[b]..e.at[b + 1]] { sum += x * x }
+            e.voices[c].energy[b] = sum
+            // 29 dB below what's there.
+            let own: f32 = sum * 0.00126
+            if b > g * n { own = std.f32.max(own, e.voices[c].allowed[b - 1] * (if short { e.short.up[b - g * n] } else { e.long.up[b] })) }
+            e.voices[c].allowed[b] = own
+        }
+        for i in 0..n {
+            let k: u64 = n - 1 - i
+            let b: u64 = g * n + k
+            let own: f32 = e.voices[c].allowed[b]
+            if i > 0 { own = std.f32.max(own, e.voices[c].allowed[b + 1] * (if short { e.short.down[k + 1] } else { e.long.down[k + 1] })) }
+            e.voices[c].allowed[b] = own
+        }
+        for k in 0..n {
+            let b: u64 = g * n + k
+            let quiet: f32 = if short { e.short.quiet[k] * size } else { e.long.quiet[k] }
+            e.voices[c].allowed[b] = std.f32.max(e.voices[c].allowed[b], quiet)
+        }
+    }
+    if short { e.voices[c].last.clear(); return }
+    // Noise spreads over the whole block, also to where the sound was still quiet.
+    let known: bool = e.voices[c].last.len() == n
+    for b in 0..n {
+        let own: f32 = e.voices[c].allowed[b]
+        if known { e.voices[c].allowed[b] = std.f32.max(std.f32.min(own, e.voices[c].last[b] * 2.0), own * 0.01); e.voices[c].last[b] = own } else { e.voices[c].last.push(own) }
+    }
+}
+
+/// Uses the sum and the difference of the two channels wherever that has less to say than both of them.
+@overflow(wrap)
+priv fn Encoder.mix(mut e: Encoder) {
+    for b in 0..e.at.len() - 1 {
+        let (middle, side) = (0.0f32, 0.0f32)
+        for i in e.at[b]..e.at[b + 1] {
+            let x: f32 = e.voices[0].lines[i]
+            let y: f32 = e.voices[1].lines[i]
+            middle += (x + y) * (x + y)
+            side += (x - y) * (x - y)
+        }
+        middle *= 0.25
+        side *= 0.25
+        // The noise of both ends up in each channel.
+        let least: f32 = std.f32.min(e.voices[0].allowed[b], e.voices[1].allowed[b]) * 0.5
+        let apart: f32 = std.f32.max(e.voices[0].energy[b] / e.voices[0].allowed[b], 1.0) * std.f32.max(e.voices[1].energy[b] / e.voices[1].allowed[b], 1.0)
+        let mixed: f32 = std.f32.max(middle / least, 1.0) * std.f32.max(side / least, 1.0)
+        e.mixed[b] = mixed < apart
+        if !e.mixed[b] { continue }
+        for i in e.at[b]..e.at[b + 1] {
+            let x: f32 = e.voices[0].lines[i]
+            let y: f32 = e.voices[1].lines[i]
+            e.voices[0].lines[i] = (x + y) * 0.5
+            e.voices[1].lines[i] = (x - y) * 0.5
+        }
+        e.voices[0].energy[b] = middle
+        e.voices[1].energy[b] = side
+        e.voices[0].allowed[b] = least
+        e.voices[1].allowed[b] = least
+    }
+}
+
+/// Finds the least noise with which a packet fits into `limit` bits, and writes it.
+priv fn Encoder.fit(mut e: Encoder, limit: u64) -> Writer {
+    for v in mut e.voices { prepare(mut v, e.at) }
+    // `much` fits and `little` doesn't, once they're known.
+    let much: f32 = NEVER
+    let little: f32 = NEVER
+    let more: f32 = e.more
+    let keep: bool = true
+    let ups: f32 = 0.0
+    for turn in 0..40 {
+        let bits: u64 = e.try_with(more, keep)
+        if bits <= limit {
+            much = more
+            if more == CLEANEST || turn >= 16 || bits + limit / 40 >= limit || little != NEVER && much - little < 0.01 { break }
+        } else { little = more }
+        if little == NEVER { more = if more <= 0.0 { CLEANEST } else if more < 0.5 { 0.0 } else { more * 0.6 } }
+        else if much == NEVER {
+            // Further out each time. If that doesn't help, whole bands may go, and it starts over.
+            more = std.f32.max(more, 0.0) * (1.2 + 0.2 * ups) + 2.0
+            ups += 1.0
+            if keep && ups == 7.0 { keep = false; ups = 0.0; little = NEVER; more = std.f32.max(e.more, 0.0) }
+        } else { more = (much + little) / 2.0 }
+    }
+    if much != NEVER && more != much { let _ = e.try_with(much, keep); more = much }
+    e.more = std.f32.clamp(more, CLEANEST, 400.0)
+    e.write()
+}
+
+/// What stays the same however much noise there is.
+@overflow(wrap)
+priv fn prepare(mut v: Voice, at: [u64]) {
+    for i in 0..at[at.len() - 1] {
+        let root: f32 = std.f32.sqrt(std.f32.abs(v.lines[i]))
+        v.bent[i] = root * std.f32.sqrt(root)
+        // It's needed as a sum below, and is only here for a moment.
+        v.whole[i] = 0
+    }
+    for b in 0..at.len() - 1 {
+        let (sum, most) = (0.0f32, 0.0f32)
+        for i in at[b]..at[b + 1] { sum += std.f32.sqrt(std.f32.abs(v.lines[i])); most = std.f32.max(most, v.bent[i]) }
+        v.form[b] = std.f32.max(sum, 1.0e-6)
+        v.finest[b] = if most <= 0.0 { 0 } else { std.num.max((std.f32.log2(most / LARGEST) * 16.0 / 3.0).to_i32() + 101, 0) }
+    }
+}
+
+/// Rounds everything with so much more noise than nobody hears, or less if `more` is below 0. Answers how many bits that takes.
+priv fn Encoder.try_with(mut e: Encoder, more: f32, keep: bool) -> u64 {
+    let bits: u64 = 7 + 16
+    if e.voices.len() == 2 {
+        bits += 3 + if e.layout.kind == EIGHT { 7 } else { 3 }
+        bits += e.at.len() - 1
+    }
+    for c in 0..e.voices.len() {
+        let v: Voice = std.mem.replace(mut e.voices[c], Voice { sound: [], lines: [], bent: [], energy: [], allowed: [], form: [], finest: [], levels: [], whole: [], peak: [], books: [] })
+        round(mut v, e.at, more, keep, e.steps, e.sizes, e.powers)
+        e.choose(mut v)
+        bits += e.size(v)
+        e.voices[c] = v
+    }
+    bits
+}
+
+/// Chooses how coarse each band's rounding is, and does it.
+@overflow(wrap)
+priv fn round(mut v: Voice, at: [u64], more: f32, keep: bool, steps: [f32], sizes: [f32], powers: [f32]) {
+    let n: u64 = at.len() - 1
+    let less: f32 = if more < 0.0 { std.f32.pow(10.0, more) } else { 1.0 }
+    // Levels can't be further apart than 60.
+    let lowest: i32 = 0
+    for b in 0..n { lowest = std.num.max(lowest, v.finest[b] - 60) }
+    for b in 0..n {
+        let own: f32 = v.allowed[b] * less
+        let energy: f32 = v.energy[b]
+        if energy <= own { v.levels[b] = -1; v.peak[b] = 0; std.slice.fill(mut v.whole[at[b]..at[b + 1]], 0u32); continue }
+        // The same is added to all, so it matters most where little was allowed.
+        let wide: f32 = (at[b + 1] - at[b]).to_f32()
+        let root: f32 = std.f32.sqrt(std.f32.sqrt(own / wide)) + std.f32.max(more, 0.0)
+        let much: f32 = root * root * root * root * wide
+        // A band that comes and goes is worse than a noisy one.
+        if keep { much = std.f32.min(much, energy * 0.5) } else if much >= energy { v.levels[b] = -1; v.peak[b] = 0; std.slice.fill(mut v.whole[at[b]..at[b + 1]], 0u32); continue }
+        let least: i32 = std.num.max(v.finest[b], lowest)
+        let level: i32 = std.num.clamp(100 + std.f32.floor(8.0 / 3.0 * std.f32.log2(6.75 * much / v.form[b])).to_i32() + 1, least, 255)
+        let peak: u32 = 0
+        // What's left is mostly small numbers, where the noise isn't what one would expect. So it's measured.
+        for _ in 0..12 {
+            let (made, most) = rounded(v.bent[at[b]..at[b + 1]], v.lines[at[b]..at[b + 1]], mut v.whole[at[b]..at[b + 1]], steps[level.to_u64()], sizes[level.to_u64()], powers)
+            peak = most
+            if made <= much || level <= least { break }
+            level -= 1
+        }
+        v.levels[b] = if peak == 0 { -1 } else { level }
+        v.peak[b] = peak
+    }
+    let last: i32 = -1
+    for b in 0..n {
+        if v.levels[b] < 0 { continue }
+        if last >= 0 && v.levels[b] > last + 60 { again(mut v, at, b, last + 60, steps, sizes, powers) }
+        if v.levels[b] >= 0 { last = v.levels[b] }
+    }
+    last = -1
+    for i in 0..n {
+        let b: u64 = n - 1 - i
+        if v.levels[b] < 0 { continue }
+        if last >= 0 && v.levels[b] > last + 60 { again(mut v, at, b, last + 60, steps, sizes, powers) }
+        last = v.levels[b]
+    }
+}
+
+priv fn again(mut v: Voice, at: [u64], b: u64, level: i32, steps: [f32], sizes: [f32], powers: [f32]) {
+    let (_, most) = rounded(v.bent[at[b]..at[b + 1]], v.lines[at[b]..at[b + 1]], mut v.whole[at[b]..at[b + 1]], steps[level.to_u64()], sizes[level.to_u64()], powers)
+    v.levels[b] = level
+    v.peak[b] = most
+}
+
+/// Rounds a band. Answers how much noise that made, and the largest number.
+@overflow(wrap)
+priv fn rounded(bent: [f32], lines: [f32], mut whole: [u32], step: f32, size: f32, powers: [f32]) -> (f32, u32) {
+    let (made, most) = (0.0f32, 0u32)
+    for i in 0..bent.len() {
+        let q: u32 = (bent[i] * step + ROUND).to_u32()
+        whole[i] = q
+        most = std.num.max(most, q)
+        let off: f32 = std.f32.abs(lines[i]) - powers[q.to_u64()] * size
+        made += off * off
+    }
+    (made, most)
+}
+
+/// The bits that a band's numbers take in each book, or a lot where they don't fit.
+@overflow(wrap)
+priv fn cost(costs: [u8], x: [u32], peak: u32) -> [u32; 12] {
+    let sum: [u32; 12] = [COSTLY; 12]
+    if peak == 0 { sum[0] = 0 }
+    let signs: u32 = 0
+    for v in x { if v > 0 { signs += 1 } }
+    if peak <= 2 {
+        let (a, b) = (0u32, 0u32)
+        let i: u64 = 0
+        while i < x.len() {
+            let k: u64 = (x[i] * 27 + x[i + 1] * 9 + x[i + 2] * 3 + x[i + 3]).to_u64()
+            a += costs[3 * 289 + k].to_u32()
+            b += costs[4 * 289 + k].to_u32()
+            i += 4
+        }
+        sum[3] = a + signs
+        sum[4] = b + signs
+    }
+    let (five, six, seven, eight, nine, ten, eleven) = (0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+    let i: u64 = 0
+    while i < x.len() {
+        let (p, q) = (x[i], x[i + 1])
+        // The codes for a number and for its opposite are equally long in the books with signs.
+        if peak <= 4 { let k: u64 = ((p + 4) * 9 + q + 4).to_u64(); five += costs[5 * 289 + k].to_u32(); six += costs[6 * 289 + k].to_u32() }
+        if peak <= 7 { let k: u64 = (p * 8 + q).to_u64(); seven += costs[7 * 289 + k].to_u32(); eight += costs[8 * 289 + k].to_u32() }
+        if peak <= 12 { let k: u64 = (p * 13 + q).to_u64(); nine += costs[9 * 289 + k].to_u32(); ten += costs[10 * 289 + k].to_u32() }
+        eleven += costs[11 * 289 + (std.num.min(p, 16) * 17 + std.num.min(q, 16)).to_u64()].to_u32()
+        if p >= 16 { eleven += (31 - p.leading_zeros()) * 2 - 3 }
+        if q >= 16 { eleven += (31 - q.leading_zeros()) * 2 - 3 }
+        i += 2
+    }
+    if peak <= 4 { sum[5] = five; sum[6] = six }
+    if peak <= 7 { sum[7] = seven + signs; sum[8] = eight + signs }
+    if peak <= 12 { sum[9] = nine + signs; sum[10] = ten + signs }
+    sum[11] = eleven + signs
+    sum
+}
+
+/// The two books for numbers up to 1 say the signs in the code, so they need the numbers themselves.
+@inline(always)
+priv fn signed(v: Voice, i: u64) -> i32 { let x: i32 = v.whole[i].to_i32(); if v.lines[i] < 0.0 { 0 - x } else { x } }
+
+@inline(always)
+priv fn four(v: Voice, i: u64) -> u64 { ((signed(v, i) + 1) * 27 + (signed(v, i + 1) + 1) * 9 + (signed(v, i + 2) + 1) * 3 + signed(v, i + 3) + 1).to_u64() }
+
+/// Chooses a book for each band. Changing it takes bits, so a run of bands with the same can be better than the best for each.
+@overflow(wrap)
+priv fn Encoder.choose(mut e: Encoder, mut v: Voice) {
+    let turn: u32 = if e.layout.kind == EIGHT { 7 } else { 9 }
+    let n: u64 = e.layout.bands
+    for g in 0..e.layout.groups {
+        let best: u32 = 0
+        let with: u8 = 0
+        for b in g * n..g * n + n {
+            let sums: [u32; 12] = cost(e.costs, v.whole[e.at[b]..e.at[b + 1]], v.peak[b])
+            if v.peak[b] <= 1 {
+                let (p, q) = (0u32, 0u32)
+                let i: u64 = e.at[b]
+                while i < e.at[b + 1] { let k: u64 = four(v, i); p += e.costs[289 + k].to_u32(); q += e.costs[2 * 289 + k].to_u32(); i += 4 }
+                sums[1] = p
+                sums[2] = q
+            }
+            let (next, next_with) = (COSTLY * 1000, 0u8)
+            for k in 0..KINDS {
+                let stay: u32 = if b == g * n { COSTLY * 1000 } else { e.ways[(b - 1) * KINDS + k] }
+                let change: u32 = best + turn
+                let own: u32 = sums[k] + if k > 0 && v.levels[b] < 0 { 1 } else { 0 }
+                e.from[b * KINDS + k] = if stay <= change { k.to_u8() } else { with }
+                let sum: u32 = std.num.min(stay, change) + own
+                e.ways[b * KINDS + k] = sum
+                if sum < next { next = sum; next_with = k.to_u8() }
+            }
+            best = next
+            with = next_with
+        }
+        for i in 0..n {
+            let b: u64 = g * n + n - 1 - i
+            v.books[b] = with
+            with = e.from[b * KINDS + with.to_u64()]
+        }
+    }
+}
+
+/// How many bits a channel takes.
+priv fn Encoder.size(e: Encoder, v: Voice) -> u64 {
+    let bits: u64 = 8 + 3 + if e.voices.len() == 2 { 0 } else if e.layout.kind == EIGHT { 15 } else { 11 }
+    let n: u64 = e.layout.bands
+    let short: bool = e.layout.kind == EIGHT
+    let level: i32 = -1
+    for g in 0..e.layout.groups {
+        let run: u64 = 0
+        for b in g * n..g * n + n {
+            run += 1
+            if b + 1 == g * n + n || v.books[b + 1] != v.books[b] { bits += 4 + if short { 3 * (run / 7 + 1) } else { 5 * (run / 31 + 1) }; run = 0 }
+            let k: u64 = v.books[b].to_u64()
+            if k == 0 { continue }
+            if k > 2 { bits += cost(e.costs, v.whole[e.at[b]..e.at[b + 1]], v.peak[b])[k].to_u64() }
+            else { let i: u64 = e.at[b]; while i < e.at[b + 1] { bits += e.costs[k * 289 + four(v, i)].to_u64(); i += 4 } }
+            let own: i32 = if v.levels[b] < 0 { level } else { v.levels[b] }
+            bits += if level < 0 || own < 0 { 1 } else { LENGTHS[(own - level + 60).to_u64()].to_u64() }
+            if own >= 0 { level = own }
+        }
+    }
+    bits
+}
+
+/// Writes the packet.
+priv fn Encoder.write(e: Encoder) -> Writer {
+    let w: Writer = Writer {}
+    let two: bool = e.voices.len() == 2
+    w.put(if two { 1 } else { 0 }, 3)
+    w.put(0, 4)
+    if two {
+        w.put(1, 1)
+        e.about(mut w)
+        let (some, all) = (false, true)
+        for b in 0..e.at.len() - 1 { if e.mixed[b] { some = true } else { all = false } }
+        w.put(if all { 2 } else if some { 1 } else { 0 }, 2)
+        if some && !all { for b in 0..e.at.len() - 1 { w.put(if e.mixed[b] { 1 } else { 0 }, 1) } }
+    }
+    for v in e.voices { e.channel(mut w, v, !two) }
+    w.put(7, 3)
+    if w.n > 0 { w.put(0, 8 - w.n) }
+    w
+}
+
+/// The kind of block, and how it's laid out.
+priv fn Encoder.about(e: Encoder, mut w: Writer) {
+    let l: Layout = e.layout
+    w.put(0, 1)
+    w.put(l.kind.to_u32(), 2)
+    w.put(if l.steep { 1 } else { 0 }, 1)
+    if l.kind != EIGHT { w.put(l.bands.to_u32(), 6); w.put(0, 1); return }
+    w.put(l.bands.to_u32(), 4)
+    for g in 0..l.groups {
+        if g > 0 { w.put(0, 1) }
+        for _ in 1..l.sizes[g] { w.put(1, 1) }
+    }
+}
+
+priv fn Encoder.channel(e: Encoder, mut w: Writer, v: Voice, alone: bool) {
+    let n: u64 = e.layout.bands
+    let level: i32 = 100
+    for i in 0..e.at.len() - 1 { let b: u64 = e.at.len() - 2 - i; if v.levels[b] >= 0 { level = v.levels[b] } }
+    w.put(level.to_u32(), 8)
+    if alone { e.about(mut w) }
+    let (bits, most) = if e.layout.kind == EIGHT { (3u64, 7u32) } else { (5u64, 31u32) }
+    for g in 0..e.layout.groups {
+        let run: u32 = 0
+        for b in g * n..g * n + n {
+            run += 1
+            if b + 1 < g * n + n && v.books[b + 1] == v.books[b] { continue }
+            w.put(v.books[b].to_u32(), 4)
+            while run >= most { w.put(most, bits); run -= most }
+            w.put(run, bits)
+            run = 0
+        }
+    }
+    for b in 0..e.at.len() - 1 {
+        if v.books[b] == NOTHING { continue }
+        let own: i32 = if v.levels[b] < 0 { level } else { v.levels[b] }
+        code(mut w, 0, (own - level + 60).to_u64())
+        level = own
+    }
+    // No single lines, no filters, and no gain.
+    w.put(0, 3)
+    for b in 0..e.at.len() - 1 { if v.books[b] != NOTHING { band(mut w, v, e.at[b], e.at[b + 1], v.books[b].to_u64()) } }
+}
+
+@inline(always)
+priv fn code(mut w: Writer, book: u64, i: u64) { w.put(CODES[BOOKS[book] + i], LENGTHS[BOOKS[book] + i].to_u64()) }
+
+/// Writes a band's numbers with a book.
+priv fn band(mut w: Writer, v: Voice, from: u64, to: u64, book: u64) {
+    let i: u64 = from
+    while i < to {
+        if book <= 2 { code(mut w, book, four(v, i)); i += 4; continue }
+        if book <= 4 {
+            code(mut w, book, (v.whole[i] * 27 + v.whole[i + 1] * 9 + v.whole[i + 2] * 3 + v.whole[i + 3]).to_u64())
+            for k in i..i + 4 { if v.whole[k] > 0 { w.put(if v.lines[k] < 0.0 { 1 } else { 0 }, 1) } }
+            i += 4
+            continue
+        }
+        if book <= 6 { code(mut w, book, ((signed(v, i) + 4) * 9 + signed(v, i + 1) + 4).to_u64()); i += 2; continue }
+        let side: u32 = if book <= 8 { 8 } else if book <= 10 { 13 } else { 17 }
+        code(mut w, book, (std.num.min(v.whole[i], side - 1) * side + std.num.min(v.whole[i + 1], side - 1)).to_u64())
+        for k in i..i + 2 { if v.whole[k] > 0 { w.put(if v.lines[k] < 0.0 { 1 } else { 0 }, 1) } }
+        if book == 11 {
+            for k in i..i + 2 {
+                let x: u32 = v.whole[k]
+                if x < 16 { continue }
+                // How many bits, in ones and a zero, and then those.
+                let n: u32 = 31 - x.leading_zeros()
+                w.put((1u32 << (n - 3)) - 2, (n - 3).to_u64())
+                w.put(x - (1u32 << n), n.to_u64())
+            }
+        }
+        i += 2
+    }
+}
+
+/// Encodes sound that comes in pieces of `piece` numbers.
+priv fn whole(rate: u32, channels: u32, bits: u32, sound: [f32], piece: u64) -> (Vec<u8>, Vec<std.bytes.Bytes>) fails { korotkoff.pcm.Error } {
+    let e: Encoder = encoder(rate, channels, bits)?
+    let out: Vec<std.bytes.Bytes> = []
+    let i: u64 = 0
+    while i < sound.len() { let to: u64 = std.num.min(i + piece, sound.len()); e.feed(sound[i..to], mut out); i = to }
+    e.finish(mut out)
+    (e.setup.clone(), out)
+}
+
+test "encoded sound comes back" {
+    try {
+        for channels in 1..3u32 {
+            // A tone on one side, and one with a sudden start on the other.
+            let sound: Vec<f32> = []
+            for i in 0..9000u64 {
+                sound.push((std.f64.sin(i.to_f64() * 0.05) * 0.4).to_f32())
+                if channels == 2 { sound.push(if i < 5200 { 0.0 } else { (std.f64.sin(i.to_f64() * 0.11) * 0.6).to_f32() }) }
+            }
+            let n: u64 = channels.to_u64()
+            let (setup, packets) = whole(48000, channels, 64000 * channels, sound, 2 * n)?
+            assert packets.len() == 10
+            let again = whole(48000, channels, 64000 * channels, sound, 1536 * n)?.1
+            for i in 0..packets.len() { assert packets[i].view_range(0, packets[i].len()) == again[i].view_range(0, again[i].len()) }
+            let d: Decoder = decoder(setup)?
+            assert d.info.format.channels == channels && d.info.format.rate == 48000
+            let back: Vec<f32> = []
+            for p in packets { assert p.len() <= 768 * n; let _ = d.feed(p, mut back) }
+            assert d.bad == 0 && back.len() == 10240 * n
+            let (off, all) = (0.0f64, 0.0f64)
+            for i in 0..sound.len() { let x: f64 = (back[i + LEAD * n] - sound[i]).to_f64(); off += x * x; all += sound[i].to_f64() * sound[i].to_f64() }
+            // At least 30 dB between the sound and its noise.
+            assert off * 1000.0 < all
+        }
+    } catch { korotkoff.pcm.Error { .. } => assert false }
+}
+
+test "what can't be encoded" {
+    assert (try { let _ = encoder(48000, 6, 128000)?; false } catch { korotkoff.pcm.Error { .. } => true })
+    assert (try { let _ = encoder(47000, 2, 128000)?; false } catch { korotkoff.pcm.Error { .. } => true })
+    try {
+        // Too loud, no number at all, and far too few bits.
+        let odd: Vec<f32> = []
+        for i in 0..8192u64 { odd.push(if i % 3 == 0 { 9.0 } else if i % 7 == 0 { std.f32.from_bits(0x7fc0_0000) } else if i % 5 == 0 { -1.0e30 } else { 0.0 }) }
+        let (setup, packets) = whole(44100, 2, 1, odd, 700)?
+        let d: Decoder = decoder(setup)?
+        let back: Vec<f32> = []
+        for p in packets { let _ = d.feed(p, mut back) }
+        assert d.bad == 0 && packets.len() == 5
+        // Nothing went in, so there's nothing but the end.
+        assert whole(44100, 1, 64000, [], 1)?.1.len() == 1
+    } catch { korotkoff.pcm.Error { .. } => assert false }
+}

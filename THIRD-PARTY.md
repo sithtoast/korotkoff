@@ -40,7 +40,7 @@ Korotkoff as a whole is Copyright (c) 2026 William Holt and under the [MIT Licen
 > NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 > SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-`src/aac_tables.blood` has the code and band tables from `aac_rom.c` of [vo-aacenc](https://sourceforge.net/projects/opencore-amr/files/vo-aacenc/), rearranged for decoding:
+`src/aac_tables.blood` has the code and band tables from `aac_rom.c` of [vo-aacenc](https://sourceforge.net/projects/opencore-amr/files/vo-aacenc/), rearranged for decoding and used for encoding, too:
 
 > Copyright 2003-2010, VisualOn, Inc.
 >
