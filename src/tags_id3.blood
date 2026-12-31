@@ -1,0 +1,275 @@
+/// ID3, the tags of MP3 files: versions 2.2 to 2.4 are read, and 2.4 is written.
+namespace korotkoff.tags
+
+/// The names that ID3 has for things, in version 2.2 and since, and what they're called here.
+priv const FRAMES: [(str, str, str); 25] = [
+    ("TT2", "TIT2", "TITLE"), ("TP1", "TPE1", "ARTIST"), ("TAL", "TALB", "ALBUM"), ("TP2", "TPE2", "ALBUMARTIST"), ("TCM", "TCOM", "COMPOSER"),
+    ("TCO", "TCON", "GENRE"), ("TRK", "TRCK", "TRACKNUMBER"), ("TPA", "TPOS", "DISCNUMBER"), ("TYE", "TDRC", "DATE"), ("TRC", "TSRC", "ISRC"),
+    ("TBP", "TBPM", "BPM"), ("TPB", "TPUB", "LABEL"), ("TCR", "TCOP", "COPYRIGHT"), ("TXT", "TEXT", "LYRICIST"), ("TP3", "TPE3", "CONDUCTOR"),
+    ("TP4", "TPE4", "REMIXER"), ("TT1", "TIT1", "GROUPING"), ("TT3", "TIT3", "SUBTITLE"), ("TCP", "TCMP", "COMPILATION"), ("TSP", "TSOP", "ARTISTSORT"),
+    ("TSA", "TSOA", "ALBUMSORT"), ("TST", "TSOT", "TITLESORT"), ("TS2", "TSO2", "ALBUMARTISTSORT"), ("TLA", "TLAN", "LANGUAGE"), ("", "TDOR", "ORIGINALDATE"),
+]
+
+/// What programs that ask MusicBrainz write into ID3, and into FLAC.
+priv const LONG_NAMES: [(str, str); 6] = [
+    ("MusicBrainz Album Id", "MUSICBRAINZ_ALBUMID"), ("MusicBrainz Artist Id", "MUSICBRAINZ_ARTISTID"),
+    ("MusicBrainz Album Artist Id", "MUSICBRAINZ_ALBUMARTISTID"), ("MusicBrainz Release Group Id", "MUSICBRAINZ_RELEASEGROUPID"),
+    ("MusicBrainz Release Track Id", "MUSICBRAINZ_RELEASETRACKID"), ("Acoustid Id", "ACOUSTID_ID"),
+]
+
+/// The genres that have a number.
+priv const GENRES: [str; 80] = [
+    "Blues", "Classic Rock", "Country", "Dance", "Disco", "Funk", "Grunge", "Hip-Hop", "Jazz", "Metal", "New Age", "Oldies",
+    "Other", "Pop", "R&B", "Rap", "Reggae", "Rock", "Techno", "Industrial", "Alternative", "Ska", "Death Metal", "Pranks",
+    "Soundtrack", "Euro-Techno", "Ambient", "Trip-Hop", "Vocal", "Jazz+Funk", "Fusion", "Trance", "Classical",
+    "Instrumental", "Acid", "House", "Game", "Sound Clip", "Gospel", "Noise", "Alternative Rock", "Bass", "Soul", "Punk",
+    "Space", "Meditative", "Instrumental Pop", "Instrumental Rock", "Ethnic", "Gothic", "Darkwave", "Techno-Industrial",
+    "Electronic", "Pop-Folk", "Eurodance", "Dream", "Southern Rock", "Comedy", "Cult", "Gangsta", "Top 40", "Christian Rap",
+    "Pop/Funk", "Jungle", "Native American", "Cabaret", "New Wave", "Psychedelic", "Rave", "Showtunes", "Trailer", "Lo-Fi",
+    "Tribal", "Acid Punk", "Acid Jazz", "Polka", "Retro", "Musical", "Rock & Roll", "Hard Rock",
+]
+
+priv struct Frame {
+    name: str,
+    flags: u8,
+    /// Where it is, with its header and without.
+    at: u64,
+    from: u64,
+    to: u64,
+}
+
+priv struct Id3 { version: u8 = 0, body: Vec<u8> = [], frames: Vec<Frame> = [] }
+
+priv fn is_name(d: [u8], at: u64, n: u64) -> bool {
+    if at + n > d.len() { return false }
+    for c in d[at..at + n] { if !(c >= 'A' && c <= 'Z' || c >= '0' && c <= '9') { return false } }
+    true
+}
+
+/// Finds the frames of the tag at the start of `file`.
+priv fn frames(file: [u8]) -> Id3 {
+    let len: u64 = id3v2_len(file)
+    if len <= 10 { return Id3 {} }
+    let version: u8 = file[3]
+    if version < 2 || version > 4 { return Id3 {} }
+    let all: Id3 = Id3 { version }
+    all.body = if version < 4 && (file[5] & 128) != 0 { resync(file[10..len]) } else { file[10..len].to_vec() }
+    let d: [u8] = all.body
+    let skip: u64 = 0
+    if version >= 3 && (file[5] & 64) != 0 && d.len() >= 4 { skip = if version == 3 { 4 + std.bytes.load_u32_be(d, 0).to_u64() } else { synchsafe(d, 0) } }
+    let name: u64 = if version == 2 { 3 } else { 4 }
+    let head: u64 = if version == 2 { 6 } else { 10 }
+    let found: Vec<Frame> = []
+    loop (at: u64 = skip) {
+        if at + head > d.len() || !is_name(d, at, name) { break }
+        let from: u64 = at + head
+        let size: u64 = if version == 2 { std.bytes.load_u24_be(d, at + 3).to_u64() } else { std.bytes.load_u32_be(d, at + 4).to_u64() }
+        if version == 4 {
+            // Some programs wrote plain sizes here. That shows if the next frame is where such a size says, and not where it should be.
+            let right: u64 = synchsafe(d, at + 4)
+            let odd: bool = ((d[at + 4] | d[at + 5] | d[at + 6] | d[at + 7]) & 128) != 0
+            if !(odd || right != size && !fits(d, from + right) && fits(d, from + size)) { size = right }
+        }
+        if size > d.len() - from { break }
+        let flags: u8 = if version == 2 { 0 } else { d[at + 9] }
+        // This one goes for all frames.
+        if version == 4 && (file[5] & 128) != 0 { flags = flags | 2 }
+        found.push(Frame { name: std.text.from_utf8_lossy(d[at..at + name]), flags, at, from, to: from + size })
+        continue(from + size)
+    }
+    all.frames = found
+    all
+}
+
+/// Whether a tag can go on at `at`: with a frame, with nothing, or at its end.
+priv fn fits(d: [u8], at: u64) -> bool { at == d.len() || at < d.len() && (d[at] == 0 || is_name(d, at, 4)) }
+
+/// What's in a frame, or nothing if it's locked or packed.
+priv fn Id3.inside(t: Id3, f: Frame) -> Vec<u8> {
+    let d: [u8] = t.body[f.from..f.to]
+    if t.version == 2 { return d.to_vec() }
+    if t.version == 3 { return if (f.flags & 0xc0) != 0 { [] } else if (f.flags & 0x20) != 0 && !d.is_empty() { d[1..].to_vec() } else { d.to_vec() } }
+    if (f.flags & 0x0c) != 0 { return [] }
+    let skip: u64 = (if (f.flags & 0x40) != 0 { 1 } else { 0 }) + (if (f.flags & 1) != 0 { 4 } else { 0 })
+    if skip > d.len() { return [] }
+    if (f.flags & 2) != 0 { resync(d[skip..]) } else { d[skip..].to_vec() }
+}
+
+/// Where the text that starts at `at` ends, and what comes after it begins.
+priv fn text_end(kind: u8, d: [u8], at: u64) -> (u64, u64) {
+    let wide: u64 = if kind == 1 || kind == 2 { 2 } else { 1 }
+    loop (i: u64 = at) {
+        if i + wide > d.len() { return (d.len(), d.len()) }
+        if d[i] == 0 && (wide == 1 || d[i + 1] == 0) { return (i, i + wide) }
+        continue(i + wide)
+    }
+}
+
+/// `kind` is how the letters are written. `big` is for text that goes on without saying which byte comes first.
+priv fn letters(kind: u8, d: [u8], big: bool) -> str {
+    match kind {
+        0 => tidy(raw_latin1(d)),
+        1 | 2 => if d.len() >= 2 && d[0] == 0xfe && d[1] == 0xff { tidy(raw_utf16(d[2..], true)) }
+             else if d.len() >= 2 && d[0] == 0xff && d[1] == 0xfe { tidy(raw_utf16(d[2..], false)) }
+             else { tidy(raw_utf16(d, kind == 2 || big)) },
+        _ => tidy(std.text.from_utf8_lossy(d)),
+    }
+}
+
+/// All the texts in `d`, which zeros divide.
+priv fn texts(kind: u8, d: [u8]) -> Vec<str> {
+    let all: Vec<str> = []
+    let big: bool = kind == 1 && d.len() >= 2 && d[0] == 0xfe && d[1] == 0xff
+    let at: u64 = 0
+    while at < d.len() {
+        let (to, next) = text_end(kind, d, at)
+        let s: str = letters(kind, d[at..to], big)
+        if !s.is_empty() { all.push(s) }
+        at = next
+    }
+    all
+}
+
+/// A genre can be a number, `(17)`, or `(17)Rock`.
+priv fn genre(s: str) -> str {
+    let end: u64 = s.find(")") ?? 0
+    if s.starts_with("(") && end > 1 {
+        if end + 1 < s.len() { return s[end + 1..].clone() }
+        let inner: str = s[1..end].clone()
+        if inner == "RX" { return "Remix" }
+        if inner == "CR" { return "Cover" }
+        return genre(inner)
+    }
+    let n: u64 = std.num.parse_u64(s) ?? GENRES.len()
+    if n < GENRES.len() { GENRES[n].clone() } else { s.clone() }
+}
+
+priv fn read_id3(file: [u8], mut t: Tags) {
+    let id3: Id3 = frames(file)
+    let (year, day) = ("", "")
+    for f in id3.frames {
+        let d: Vec<u8> = id3.inside(f)
+        if d.len() < 2 { continue }
+        match f.name {
+            "APIC" | "PIC" => { if id3_picture(d, id3.version == 2) is .Some(p) { t.pictures.push(p) } },
+            "TXXX" | "TXX" => {
+                let (to, next) = text_end(d[0], d, 1)
+                let name: str = letters(d[0], d[1..to], false)
+                for (long, short) in LONG_NAMES { if std.text.eq_ignore_ascii_case(long, name) { name = short.clone() } }
+                for v in texts(d[0], d[next..]) { take(mut t, name, v) }
+            },
+            "COMM" | "COM" => { if is_comment(d) { for v in texts(d[0], d[text_end(d[0], d, 4).1..]) { take(mut t, "COMMENT", v) } } },
+            // Before version 2.4 the day is apart from the year, as DDMM.
+            "TYER" => year = letters(d[0], d[1..], false),
+            "TDAT" => day = letters(d[0], d[1..], false),
+            _ => {
+                for (old, new, name) in FRAMES {
+                    if f.name != old && f.name != new { continue }
+                    for v in texts(d[0], d[1..]) { take(mut t, name, if name == "GENRE" { genre(v) } else { v }) }
+                }
+            },
+        }
+    }
+    if !year.is_empty() && t.get("DATE").is_empty() {
+        t.add("DATE", if year.len() == 4 && day.len() == 4 && number(day) > 0 { "$year-${day[2..4]}-${day[0..2]}" } else { year })
+    }
+}
+
+/// Whether a comment is one for people. Programs keep things of their own in others, which have a name.
+priv fn is_comment(d: [u8]) -> bool { d.len() > 4 && letters(d[0], d[4..text_end(d[0], d, 4).0], false).is_empty() }
+
+priv fn id3_picture(d: [u8], old: bool) -> Option<Picture> {
+    let mime: str = ""
+    let at: u64 = 4
+    if old {
+        if d.len() < 6 { return .None }
+        mime = match std.text.ascii_upper_str(latin1(d[1..4])) { "PNG" => "image/png", "JPG" => "image/jpeg", _ => return .None }
+    } else {
+        let (to, next) = text_end(0, d, 1)
+        mime = std.text.ascii_lower_str(latin1(d[1..to]))
+        at = next
+        // Some name only the kind, and `-->` is for an address instead of a picture.
+        if mime == "-->" { return .None }
+        if mime == "image/jpg" || mime == "jpg" || mime == "jpeg" { mime = "image/jpeg" }
+        if mime == "png" { mime = "image/png" }
+    }
+    if at + 1 >= d.len() { return .None }
+    let (to, next) = text_end(d[0], d, at + 1)
+    if next >= d.len() { return .None }
+    .Some(Picture { kind: d[at].to_u32(), mime, text: letters(d[0], d[at + 1..to], false), data: d[next..].to_vec() })
+}
+
+priv fn push_synchsafe(n: u64, mut out: Vec<u8>) { for k in 0..4u64 { out.push((n >> ((3 - k) * 7) & 127).to_u8()) } }
+
+priv fn push_frame(name: str, body: [u8], mut out: Vec<u8>) {
+    out.push_str(name)
+    push_synchsafe(body.len(), mut out)
+    out.push_u16_be(0)
+    out.push_bytes(body)
+}
+
+/// Makes the tag for `t`. What `old`, the file until now, has in frames that aren't known here goes on in it.
+priv fn write_id3(t: Tags, old: [u8]) -> Vec<u8> fails { korotkoff.pcm.Error } {
+    let all: Vec<u8> = []
+    let done: Vec<str> = ["TRACKTOTAL", "DISCTOTAL"]
+    // A total alone still has its frame.
+    let names: Vec<str> = [f.name.clone() for f in t.fields]
+    for (total, name) in [("TRACKTOTAL", "TRACKNUMBER"), ("DISCTOTAL", "DISCNUMBER")] { if names.contains(total) && !names.contains(name) { names.push(name.clone()) } }
+    for name in names {
+        if done.contains(name) { continue }
+        done.push(name.clone())
+        let values: str = std.text.join(t.all(name), "\0")
+        let total: str = if name == "TRACKNUMBER" { t.get("TRACKTOTAL") } else if name == "DISCNUMBER" { t.get("DISCTOTAL") } else { "" }
+        if !total.is_empty() { values = "${if values.is_empty() { "0" } else { values }}/$total" }
+        let id: str = "TXXX"
+        for (_, new, known) in FRAMES { if known == name { id = new.clone() } }
+        // All text is UTF-8, which is number 3.
+        let body: Vec<u8> = [3]
+        if name == "COMMENT" { id = "COMM"; body.push_str("eng\0") }
+        else if id == "TXXX" {
+            let long: str = name.clone()
+            for (l, short) in LONG_NAMES { if short == name { long = l.clone() } }
+            body.push_str(long)
+            body.push(0)
+        }
+        body.push_str(values)
+        push_frame(id, body, mut all)
+    }
+    for p in t.pictures {
+        let body: Vec<u8> = [3]
+        body.push_str(p.mime)
+        body.push(0)
+        body.push(std.num.min(p.kind, 255).to_u8())
+        body.push_str(p.text)
+        body.push(0)
+        body.push_bytes(p.data)
+        push_frame("APIC", body, mut all)
+    }
+    let was: Id3 = frames(old)
+    for f in was.frames {
+        // Names from before version 2.3 mean nothing now, and there packed and locked frames are written in another way.
+        if was.version < 3 || was.version == 3 && f.flags != 0 || is_known(f.name) { continue }
+        if f.name == "COMM" && is_comment(was.inside(f)) { continue }
+        if was.version == 3 { push_frame(f.name, was.body[f.from..f.to], mut all) }
+        else {
+            all.push_str(f.name)
+            push_synchsafe(f.to - f.from, mut all)
+            all.push(was.body[f.at + 8])
+            all.push(f.flags)
+            all.push_bytes(was.body[f.from..f.to])
+        }
+    }
+    if all.is_empty() { return [] }
+    if all.len() >= 1u64 << 28 { fail korotkoff.pcm.Error { why: "ID3 has no room for 256 MB or more" } }
+    let out: Vec<u8> = std.bytes.of_str("ID3\x04\0\0")
+    push_synchsafe(all.len(), mut out)
+    out.push_bytes(all)
+    out
+}
+
+/// Whether a frame is written from `Tags`.
+priv fn is_known(name: str) -> bool {
+    if name == "TXXX" || name == "APIC" || name == "TYER" || name == "TDAT" { return true }
+    for (_, new, _) in FRAMES { if new == name { return true } }
+    false
+}

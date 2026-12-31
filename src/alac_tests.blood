@@ -63,6 +63,9 @@ test "ALAC gives back just what went in" {
     let out: Vec<f32> = []
     assert d.feed(unhex(ALAC), mut out) == 400 && d.bad == 0 && out.len() == 800
     for i in 0..400u64 { assert out[i * 2] * 32768.0 == wave(i, false).to_f32() && out[i * 2 + 1] * 32768.0 == wave(i, true).to_f32() }
+    let whole: Vec<i32> = []
+    assert d.feed_exact(unhex(ALAC), mut whole) == 400 && whole.len() == 800
+    for i in 0..400u64 { assert whole[i * 2] == wave(i, false) && whole[i * 2 + 1] == wave(i, true) }
     // Packets need none of those before them, and a damaged one is silent.
     let cut: Vec<u8> = unhex(ALAC)
     cut.truncate(300)

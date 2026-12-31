@@ -1,4 +1,4 @@
-/// Song titles: ID3 (MP3), Vorbis comments (FLAC) and INFO lists (WAV).
+/// Song titles for `Info`: ID3 (MP3), Vorbis comments (FLAC) and INFO lists (WAV). All that a file says is in `tags_all.blood`.
 namespace korotkoff.tags
 
 /// Text without control characters, which could otherwise steer the terminal.
@@ -11,13 +11,16 @@ pub fn clean(raw: str) -> str {
     (out.to_str() ?? "").trim()
 }
 
-priv fn latin1(d: [u8]) -> str {
+priv fn latin1(d: [u8]) -> str { clean(raw_latin1(d)) }
+priv fn utf16(d: [u8], big: bool) -> str { clean(raw_utf16(d, big)) }
+
+priv fn raw_latin1(d: [u8]) -> str {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     for b in d { let _ = out.push_scalar(b.to_u32()) }
-    clean(out.to_str() ?? "")
+    out.to_str() ?? ""
 }
 
-priv fn utf16(d: [u8], big: bool) -> str {
+priv fn raw_utf16(d: [u8], big: bool) -> str {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     loop (i: u64 = 0) {
         if i + 2 > d.len() { break }
@@ -31,7 +34,7 @@ priv fn utf16(d: [u8], big: bool) -> str {
         if u < 0xd800 || u >= 0xe000 { let _ = out.push_scalar(u) }
         continue(i + 2)
     }
-    clean(out.to_str() ?? "")
+    out.to_str() ?? ""
 }
 
 priv fn unit(d: [u8], i: u64, big: bool) -> u32 {

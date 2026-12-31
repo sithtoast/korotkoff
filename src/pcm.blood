@@ -29,6 +29,13 @@ pub struct Info {
 
 pub fn Info.seconds(i: Info) -> f64 { i.frames.to_f64() / i.format.rate.to_f64() }
 
+/// Rounds sound to whole numbers of `bits` bits, 4 to 32, and adds them to `out`. What's too loud for them is cut off.
+pub fn round(sound: [f32], bits: u32, mut out: Vec<i32>) {
+    let half: f64 = (1u64 << (std.num.clamp(bits, 4, 32) - 1).to_u64()).to_f64()
+    out.reserve(sound.len())
+    for x in sound { out.push(std.f64.clamp(std.f64.round_ties_even(x.to_f64() * half), 0.0 - half, half - 1.0).to_i32()) }
+}
+
 /// Refuses what no sound server would play.
 pub fn check(f: Format) -> Format fails { Error } {
     if f.channels == 0 || f.channels > 8 { fail Error { why: "it has ${f.channels} channels, and 1 to 8 are supported" } }

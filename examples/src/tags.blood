@@ -1,0 +1,34 @@
+/// Shows what a file says about its music, or changes it. The changed file is a new one.
+///
+///   tags IN
+///   tags IN OUT NAME=VALUE...      an empty VALUE removes what has that name, and `cover=FILE` puts a JPEG or PNG in
+namespace korotkoff.examples.tags
+
+fn run(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { korotkoff.pcm.Error, std.sys.IoError } {
+    let d: Vec<u8> = std.sys.Fs.read(args[0])?
+    let t = korotkoff.tags.read(d)
+    if args.len() == 1 {
+        for f in t.fields { std.sys.Stdio.write_out("${f.name}=${f.value}\n")? }
+        for p in t.pictures { std.sys.Stdio.write_out("picture ${p.kind}: ${p.mime}, ${p.data.len()} bytes ${p.text}\n")? }
+        return
+    }
+    for a in args[2..] {
+        let at: u64 = a.find("=") ?? 0
+        if at == 0 { fail korotkoff.pcm.Error { why: "$a has no name and value" } }
+        if a[..at] != "cover" { t.set(a[..at].clone(), a[at + 1..].clone()); continue }
+        t.pictures.clear()
+        if at + 1 == a.len() { continue }
+        let data: Vec<u8> = std.sys.Fs.read(a[at + 1..])?
+        t.pictures.push(korotkoff.tags.Picture { mime: if data.len() > 0 && data[0] == 0x89 { "image/png" } else { "image/jpeg" }, data })
+    }
+    std.sys.Fs.write_atomic(args[1], korotkoff.tags.write(d, t)?)?
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.is_empty() { std.sys.Stdio.eprintln("usage: tags IN, or tags IN OUT NAME=VALUE..."); return 2 }
+    try { run(args)?; 0 } catch {
+        korotkoff.pcm.Error { why } => { std.sys.Stdio.eprintln("that can't be done: $why"); 1 },
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("a file can't be read or written"); 1 },
+    }
+}

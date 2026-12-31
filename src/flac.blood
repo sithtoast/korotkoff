@@ -1,4 +1,4 @@
-/// FLAC, as RFC 9639 describes it: any block size, 1 to 8 channels, up to 24 bits a sample.
+/// FLAC, as RFC 9639 describes it: any block size, 1 to 8 channels, 4 to 32 bits a sample. The way back is in `flac_encoder.blood`.
 ///
 /// It decodes a frame at a time, so playing starts at once, and it carries on past damage: a frame
 /// that fails its checksum is left out and counted.
@@ -16,12 +16,20 @@ pub struct Decoder {
     /// One buffer for each channel.
     priv work: Vec<Vec<i32>>,
     priv coef: Vec<i32>,
+    /// The difference of two channels of 32 bits, which needs 33.
+    priv apart: Vec<i64> = [],
     /// Leave out sound before this, after a seek.
     priv from: u64 = 0,
     /// The next frame to give.
     pub pos: u64 = 0,
     /// How many damaged frames were left out.
     pub bad: u64 = 0,
+    /// The sum (MD5) of all sound that the file says it has.
+    priv want: Option<[u8; 16]> = .None,
+    /// That of the sound so far, while it's asked for, and room to make bytes of samples.
+    priv sum: Option<korotkoff.md5.Sum> = .None,
+    priv raw: Vec<u8> = [],
+    priv ended: bool = false,
 }
 
 /// What a frame's header says.
@@ -68,6 +76,7 @@ pub fn open(d: [u8]) -> Decoder fails { korotkoff.pcm.Error } {
     let info: korotkoff.pcm.Info = korotkoff.pcm.Info { kind: "FLAC", format: korotkoff.pcm.Format { rate: 0, channels: 0 } }
     let block: u64 = 0
     let points: Vec<(u64, u64)> = []
+    let want: Option<[u8; 16]> = .None
     let audio: u64 = loop (at: u64 = 4) {
         if at + 4 > d.len() { fail korotkoff.pcm.Error { why: "it's cut off before the sound starts" } }
         let kind: u8 = d[at] & 127
@@ -83,6 +92,11 @@ pub fn open(d: [u8]) -> Decoder fails { korotkoff.pcm.Error } {
             info.format.channels = ((packed >> 41) & 7).to_u32() + 1
             info.bits = ((packed >> 36) & 31).to_u32() + 1
             info.frames = packed & 0xf_ffff_ffff
+            // All zeros mean that whoever made it didn't say.
+            let sum: [u8; 16] = [0; 16]
+            let some: u8 = 0
+            for i in 0..16u64 { sum[i] = body[18 + i]; some |= sum[i] }
+            want = if some != 0 { .Some(sum) } else { .None }
         }
         if kind == 3 {
             for k in 0..len / 18 {
@@ -97,11 +111,11 @@ pub fn open(d: [u8]) -> Decoder fails { korotkoff.pcm.Error } {
     }
     if info.bits == 0 { fail korotkoff.pcm.Error { why: "it has no stream information" } }
     let _ = korotkoff.pcm.check(info.format)?
-    if info.bits < 4 || info.bits > 24 { fail korotkoff.pcm.Error { why: "it has ${info.bits}-bit samples, and FLAC is supported up to 24" } }
+    if info.bits < 4 { fail korotkoff.pcm.Error { why: "it has ${info.bits}-bit samples, and FLAC has 4 or more" } }
     if info.frames > 0 { info.kbps = ((d.len() - audio).to_f64() * 8.0 / info.seconds() / 1000.0).to_u32() }
     let work: Vec<Vec<i32>> = []
     for _ in 0..info.format.channels { work.push([]) }
-    Decoder { info, audio, at: audio, block, points, work, coef: std.Vec.filled(32, 0i32) }
+    Decoder { info, audio, at: audio, block, points, work, coef: std.Vec.filled(32, 0i32), want }
 }
 
 /// Reads the frame header at byte `at`, if there's a sound one that fits this file.
@@ -162,8 +176,22 @@ priv fn find(f: Decoder, d: [u8], from: u64, to: u64) -> Option<(Head, u64)> {
 
 /// Adds the next frame to `out`. Answers how much sound that is, 0 at the end.
 pub fn Decoder.next(mut f: Decoder, d: [u8], mut out: Vec<f32>) -> u64 {
+    let .Some(got) = f.step(d) else { return 0 }
+    f.give(got.0, got.1, mut out)
+    got.0.block - got.1
+}
+
+/// The same with the whole numbers that are in the file, `info.bits` wide.
+pub fn Decoder.next_exact(mut f: Decoder, d: [u8], mut out: Vec<i32>) -> u64 {
+    let .Some(got) = f.step(d) else { return 0 }
+    f.give_exact(got.0, got.1, mut out)
+    got.0.block - got.1
+}
+
+/// Decodes the next frame into `work`. Answers what it is, and how much of its start to leave out.
+priv fn Decoder.step(mut f: Decoder, d: [u8]) -> Option<(Head, u64)> {
     loop {
-        let .Some(found) = find(f, d, f.at, d.len()) else { f.at = d.len(); return 0 }
+        let .Some(found) = find(f, d, f.at, d.len()) else { f.at = d.len(); f.ended = true; return .None }
         let (h, at) = found
         if at != f.at { f.bad += 1 }
         let end: u64 = f.frame(d, h, at)
@@ -178,13 +206,45 @@ pub fn Decoder.next(mut f: Decoder, d: [u8], mut out: Vec<f32>) -> u64 {
         let skip: u64 = if h.pos < f.from { f.from - h.pos } else { 0 }
         f.pos = h.pos + h.block
         f.from = f.pos
-        f.give(h, skip, mut out)
-        return h.block - skip
+        f.add(h, skip)
+        return .Some((h, skip))
     }
 }
 
+/// Sums up the sound from now on, to see at the end whether it's what the file was made from. Each frame has a checksum of its own,
+/// so this is for what those can't show, such as frames that are missing. It takes some time, so it's only done when asked for.
+/// Call it before the first sound, or after a jump to 0. Answers false if the file has no sum, or if it's too late.
+pub fn Decoder.sum_up(mut f: Decoder) -> bool {
+    if f.want.is_none() || f.at != f.audio || f.from != 0 { return false }
+    f.sum = .Some(korotkoff.md5.Sum.new())
+    true
+}
+
+/// Whether all sound was what the file was made from. That's only known at the end, after `sum_up`, and if there was no jump since.
+pub fn Decoder.sum_fits(f: Decoder) -> Option<bool> {
+    if !f.ended { return .None }
+    let .Some(want) = f.want else { return .None }
+    let .Some(sum) = f.sum else { return .None }
+    .Some(sum.done() == want)
+}
+
+priv fn Decoder.add(mut f: Decoder, h: Head, skip: u64) {
+    let .Some(sum) = move std.mem.replace(mut f.sum, .None) else { return }
+    f.raw.clear()
+    let each: u32 = (h.bits + 7) / 8
+    for i in skip..h.block { for c in 0..h.channels.to_u64() { push_sample(mut f.raw, f.work[c][i], each) } }
+    sum.feed(f.raw)
+    f.sum = .Some(sum)
+}
+
+/// A sample as FLAC's sum wants it: in whole bytes, with the lowest first.
+priv fn push_sample(mut out: Vec<u8>, x: i32, each: u32) {
+    let v: u32 = x.to_u32()
+    match each { 1 => out.push((v & 255).to_u8()), 2 => out.push_u16_le((v & 0xffff).to_u16()), 3 => out.push_u24_le(v & 0xff_ffff), _ => out.push_u32_le(v) }
+}
+
 priv fn Decoder.give(f: Decoder, h: Head, skip: u64, mut out: Vec<f32>) {
-    let scale: f32 = 1.0 / (1u32 << (h.bits - 1)).to_f32()
+    let scale: f32 = 1.0 / (1u64 << (h.bits - 1).to_u64()).to_f32()
     out.reserve((h.block - skip) * h.channels.to_u64())
     if h.channels == 2 {
         let l: [i32] = f.work[0][0..h.block]
@@ -198,6 +258,11 @@ priv fn Decoder.give(f: Decoder, h: Head, skip: u64, mut out: Vec<f32>) {
     for i in skip..h.block { for c in 0..h.channels.to_u64() { out.push(f.work[c][i].to_f32() * scale) } }
 }
 
+priv fn Decoder.give_exact(f: Decoder, h: Head, skip: u64, mut out: Vec<i32>) {
+    out.reserve((h.block - skip) * h.channels.to_u64())
+    for i in skip..h.block { for c in 0..h.channels.to_u64() { out.push(f.work[c][i]) } }
+}
+
 /// Decodes the frame at `at` into `work`. Answers where it ends, or 0 if it's damaged.
 @overflow(wrap)
 priv fn Decoder.frame(mut f: Decoder, d: [u8], h: Head, at: u64) -> u64 {
@@ -206,13 +271,19 @@ priv fn Decoder.frame(mut f: Decoder, d: [u8], h: Head, at: u64) -> u64 {
         // The channel that holds a difference needs one bit more.
         let wide: bool = (h.side == 8 && c == 1) || (h.side == 9 && c == 0) || (h.side == 10 && c == 1)
         if f.work[c].len() < h.block { f.work[c] = std.Vec.filled(h.block, 0i32) }
+        if wide && h.bits == 32 {
+            if f.apart.len() < h.block { f.apart = std.Vec.filled(h.block, 0i64) }
+            if !subframe33(d, mut bit, mut f.coef, mut f.apart[0..h.block]) { return 0 }
+            continue
+        }
         if !subframe(d, mut bit, h.bits.to_u64() + (if wide { 1 } else { 0 }), mut f.coef, mut f.work[c][0..h.block]) { return 0 }
     }
     let end: u64 = (bit + 7) / 8
     if end + 2 > d.len() || crc16(d[at..end]) != std.bytes.load_u16_be(d, end) { return 0 }
     if h.side >= 8 {
         let b: Vec<i32> = std.mem.take(mut f.work[1])
-        unmix(h.side, mut f.work[0][0..h.block], mut b[0..h.block])
+        if h.bits == 32 { unmix33(h.side, f.apart[0..h.block], mut f.work[0][0..h.block], mut b[0..h.block]) }
+        else { unmix(h.side, mut f.work[0][0..h.block], mut b[0..h.block]) }
         f.work[1] = b
     }
     end + 2
@@ -233,6 +304,67 @@ priv fn unmix(side: u8, mut a: [i32], mut b: [i32]) {
             b[i] = (m - s) >> 1
         }
     }
+}
+
+/// The same with a difference of 33 bits, for samples of 32.
+@overflow(wrap)
+priv fn unmix33(side: u8, s: [i64], mut a: [i32], mut b: [i32]) {
+    for i in 0..s.len() {
+        if side == 8 { b[i] = (a[i].to_i64() - s[i]).to_i32() }
+        else if side == 9 { a[i] = (s[i] + b[i].to_i64()).to_i32() }
+        else {
+            let m: i64 = (a[i].to_i64() << 1) | (s[i] & 1)
+            a[i] = ((m + s[i]) >> 1).to_i32()
+            b[i] = ((m - s[i]) >> 1).to_i32()
+        }
+    }
+}
+
+/// Decodes one channel of a frame that has 33 bits, which only the difference of two channels of 32 bits does.
+@overflow(wrap)
+priv fn subframe33(d: [u8], mut bit: u64, mut coef: [i32], mut out: [i64]) -> bool {
+    let kind: u64 = korotkoff.bits.read(d, mut bit, 8)
+    if (kind & 128) != 0 { return false }
+    let wasted: u64 = 0
+    if (kind & 1) != 0 {
+        wasted = korotkoff.bits.peek(d, bit).leading_zeros() + 1
+        bit += wasted
+        if wasted >= 33 { return false }
+    }
+    let width: u64 = 33 - wasted
+    let n: u64 = out.len()
+    let form: u64 = kind >> 1
+    if form == 0 {
+        let v: i64 = korotkoff.bits.read_signed(d, mut bit, width)
+        for i in 0..n { out[i] = v }
+    }
+    else if form == 1 { for i in 0..n { out[i] = korotkoff.bits.read_signed(d, mut bit, width) } }
+    else if form >= 8 && form <= 12 || form >= 32 {
+        let order: u64 = if form >= 32 { form - 31 } else { form - 8 }
+        if order > n { return false }
+        for i in 0..order { out[i] = korotkoff.bits.read_signed(d, mut bit, width) }
+        let shift: i64 = 0
+        if form >= 32 {
+            let precision: u64 = korotkoff.bits.read(d, mut bit, 4) + 1
+            shift = korotkoff.bits.read_signed(d, mut bit, 5)
+            if precision == 16 || shift < 0 { return false }
+            for i in 0..order { coef[i] = korotkoff.bits.read_signed(d, mut bit, precision).to_i32() }
+        } else {
+            // These are predictions like any other, with weights that needn't be written.
+            let fixed: [[i32; 4]; 5] = [[0, 0, 0, 0], [1, 0, 0, 0], [2, -1, 0, 0], [3, -3, 1, 0], [4, -6, 4, -1]]
+            for i in 0..order { coef[i] = fixed[order][i] }
+        }
+        let off: Vec<i32> = std.Vec.filled(n, 0i32)
+        if !residual(d, mut bit, order, mut off) { return false }
+        for i in order..n {
+            let sum: i64 = 0
+            for j in 0..order { sum += coef[j].to_i64() * out[i - 1 - j] }
+            out[i] = off[i].to_i64() + (sum >> shift)
+        }
+    }
+    else { return false }
+    if wasted > 0 { for i in 0..n { out[i] = out[i] << wasted.to_i64() } }
+    bit <= d.len() * 8
 }
 
 /// Decodes one channel of a frame. False if it can't be right.
@@ -381,18 +513,29 @@ pub fn Decoder.seek(mut f: Decoder, d: [u8], frame: u64) {
     f.at = low
     f.from = frame
     f.pos = frame
+    f.ended = false
+    f.sum = .None
 }
 
 /// Decodes one frame that came by itself, as in a film, and adds its sound to `out`. Answers how much that is.
 pub fn Decoder.feed(mut f: Decoder, p: [u8], mut out: Vec<f32>) -> u64 {
+    let (h, good) = f.packet(p)
+    if good { f.give(h, 0, mut out) } else { for _ in 0..h.block * f.info.format.channels.to_u64() { out.push(0.0) } }
+    h.block
+}
+
+/// The same with the whole numbers that are in the file, `info.bits` wide.
+pub fn Decoder.feed_exact(mut f: Decoder, p: [u8], mut out: Vec<i32>) -> u64 {
+    let (h, good) = f.packet(p)
+    if good { f.give_exact(h, 0, mut out) } else { for _ in 0..h.block * f.info.format.channels.to_u64() { out.push(0) } }
+    h.block
+}
+
+/// Decodes a frame that came by itself into `work`. If it's damaged, the answer still says how long a gap to leave: better that than a bang.
+priv fn Decoder.packet(mut f: Decoder, p: [u8]) -> (Head, bool) {
     let h: Head = head(f, p, 0) ?? Head { pos: 0, block: 0, rate: 0, channels: 0, side: 0, bits: 0, len: 0 }
-    if h.block > 0 && f.frame(p, h, 0) > 0 {
-        f.give(h, 0, mut out)
-        return h.block
-    }
+    if h.block > 0 && f.frame(p, h, 0) > 0 { return (h, true) }
     f.bad += 1
-    // Better a gap than a bang.
-    let n: u64 = if h.block > 0 { h.block } else { f.block }
-    for _ in 0..n * f.info.format.channels.to_u64() { out.push(0.0) }
-    n
+    if h.block == 0 { h.block = f.block }
+    (h, false)
 }

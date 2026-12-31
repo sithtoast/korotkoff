@@ -1,0 +1,483 @@
+/// FLAC the other way: turns whole numbers into packets that give back just the same.
+///
+/// Each block of 4096 samples is guessed from what came before, in several ways, and the shortest is kept: by fixed weights, or
+/// by weights made for this block under a few windows. Of two channels, the difference or the mean can take the place of one.
+/// What the guesses are off by is written in Rice codes. All of it is in the part of FLAC that every player knows.
+namespace korotkoff.flac
+
+pub const BLOCK: u64 = 4096
+/// The most samples that a guess looks back, and the bits of its weights.
+priv const ORDER: u64 = 12
+priv const PRECISION: u64 = 15
+/// A block's codes are in up to 2^6 parts with a length of their own.
+priv const PARTS: u64 = 6
+priv const WINDOWS: u64 = 3
+/// Seconds between the places in a file that players can go to directly.
+priv const APART: u64 = 10
+
+/// How one channel of a block is written.
+priv struct Plan {
+    /// As in the file: 0 is one value for all, 1 is as it is, 8 and up are fixed weights, 32 and up are own ones.
+    kind: u64 = 1,
+    order: u64 = 0,
+    /// Zeros at the end of each sample, and the bits without them.
+    wasted: u64 = 0,
+    width: u64 = 0,
+    weights: [i32; 12] = [0; 12],
+    shift: u64 = 0,
+    /// The first samples, and then how far off each guess is.
+    off: Vec<i32> = [],
+    codes: Codes = Codes {},
+    /// About how long it gets.
+    bits: u64 = 0,
+}
+
+/// The lengths of a block's codes: a number for each of 2^`parts` parts.
+priv struct Codes { parts: u64 = 0, ks: Vec<u8> = [], bits: u64 = 0 }
+
+priv struct Writer { out: std.bytes.Bytes = std.bytes.Bytes.new(), rest: u64 = 0, n: u64 = 0 }
+
+/// Adds the lowest `bits` of `v`, up to 48.
+@inline(always) @overflow(wrap)
+priv fn Writer.put(mut w: Writer, v: u64, bits: u64) {
+    w.rest = w.rest << bits | v & (1u64 << bits) - 1
+    w.n += bits
+    while w.n >= 8 { w.n -= 8; w.out.push_byte((w.rest >> w.n & 255).to_u8()) }
+}
+
+pub struct Encoder {
+    pub format: korotkoff.pcm.Format,
+    pub bits: u32,
+    /// How many frames of sound are in packets so far.
+    pub frames: u64 = 0,
+    /// Samples that wait for a whole block, with the channels in turn.
+    priv wait: Vec<i32> = [],
+    /// The size of each packet.
+    priv sizes: Vec<u32> = [],
+    priv sum: korotkoff.md5.Sum = korotkoff.md5.Sum.new(),
+    /// The sum of all, once that's known.
+    priv done: Option<[u8; 16]> = .None,
+    priv windows: Vec<Vec<f64>> = [],
+    /// The length that the windows are for.
+    priv long: u64 = 0,
+    priv raw: Vec<u8> = [],
+}
+
+/// Makes an encoder for sound with 1 to 8 channels of 4 to 32 bits.
+pub fn encoder(rate: u32, channels: u32, bits: u32) -> Encoder fails { korotkoff.pcm.Error } {
+    let format: korotkoff.pcm.Format = korotkoff.pcm.check(korotkoff.pcm.Format { rate, channels })?
+    if bits < 4 || bits > 32 { fail korotkoff.pcm.Error { why: "FLAC has 4 to 32 bits a sample, and not $bits" } }
+    Encoder { format, bits }
+}
+
+/// Takes any amount of sound with the channels in turn, and adds the packets that are ready. What's too loud for `bits` is cut off.
+pub fn Encoder.feed(mut e: Encoder, sound: [i32], mut packets: Vec<std.bytes.Bytes>) {
+    let each: u64 = BLOCK * e.format.channels.to_u64()
+    let most: i64 = (1i64 << (e.bits - 1).to_i64()) - 1
+    let (low, high): (i32, i32) = ((-most - 1).to_i32(), most.to_i32())
+    let at: u64 = 0
+    while at < sound.len() {
+        let to: u64 = std.num.min(at + each - e.wait.len(), sound.len())
+        for i in at..to { let x: i32 = sound[i]; e.wait.push(if x < low { low } else if x > high { high } else { x }) }
+        at = to
+        if e.wait.len() == each { packets.push(e.block()) }
+    }
+}
+
+/// Adds the last packet, if there's sound left for one. Nothing can come after it.
+pub fn Encoder.finish(mut e: Encoder, mut packets: Vec<std.bytes.Bytes>) {
+    let whole: u64 = e.wait.len() / e.format.channels.to_u64() * e.format.channels.to_u64()
+    e.wait.truncate(whole)
+    if whole > 0 { packets.push(e.block()) }
+    e.done = .Some(e.sum.done())
+}
+
+priv fn Encoder.info(e: Encoder, mut out: Vec<u8>) {
+    out.push_u16_be(BLOCK.to_u16())
+    out.push_u16_be(BLOCK.to_u16())
+    let (small, large): (u32, u32) = (0, 0)
+    for n in e.sizes { if small == 0 || n < small { small = n }; if n > large { large = n } }
+    out.push_u24_be(std.num.min(small, 0xff_ffff))
+    out.push_u24_be(std.num.min(large, 0xff_ffff))
+    // More than 36 bits of them count as not known.
+    let frames: u64 = if e.done.is_none() || e.frames >> 36 != 0 { 0 } else { e.frames }
+    out.push_u64_be(e.format.rate.to_u64() << 44 | (e.format.channels - 1).to_u64() << 41 | (e.bits - 1).to_u64() << 36 | frames)
+    out.push_bytes(e.done ?? [0; 16])
+}
+
+/// What a film file has to say about its sound: `fLaC` and the 38 bytes after it. After `finish` it also says how long the sound is, and its sum.
+pub fn Encoder.setup(e: Encoder) -> Vec<u8> {
+    let out: Vec<u8> = std.bytes.of_str("fLaC")
+    out.push(128)
+    out.push_u24_be(34)
+    e.info(mut out)
+    out
+}
+
+/// What a `.flac` file has in front of its packets, with what `tags` say. Ask for it after `finish`, when it's known how long the
+/// sound is and where to jump to.
+pub fn Encoder.start(e: Encoder, tags: korotkoff.tags.Tags) -> Vec<u8> fails { korotkoff.pcm.Error } {
+    let out: Vec<u8> = e.setup()
+    out.truncate(4)
+    out.push(0)
+    out.push_u24_be(34)
+    e.info(mut out)
+    if e.done.is_some() && !e.sizes.is_empty() {
+        let points: Vec<u8> = []
+        let (at, next): (u64, u64) = (0, 0)
+        for i in 0..e.sizes.len() {
+            let pos: u64 = i * BLOCK
+            if pos + BLOCK > next {
+                points.push_u64_be(pos)
+                points.push_u64_be(at)
+                points.push_u16_be(std.num.min(BLOCK, e.frames - pos).to_u16())
+                while next < pos + BLOCK { next += APART * e.format.rate.to_u64() }
+            }
+            at += e.sizes[i].to_u64()
+        }
+        out.push(3)
+        out.push_u24_be(points.len().to_u32())
+        out.push_bytes(points)
+    }
+    korotkoff.tags.push_flac("Korotkoff", tags, mut out)?
+    out
+}
+
+/// Makes a whole file of sound that's in memory.
+pub fn file(sound: [i32], format: korotkoff.pcm.Format, bits: u32, tags: korotkoff.tags.Tags) -> Vec<u8> fails { korotkoff.pcm.Error } {
+    let e: Encoder = encoder(format.rate, format.channels, bits)?
+    let packets: Vec<std.bytes.Bytes> = []
+    e.feed(sound, mut packets)
+    e.finish(mut packets)
+    let out: Vec<u8> = e.start(tags)?
+    for p in packets { out.push_bytes(p) }
+    out
+}
+
+/// Makes a packet of what waits.
+@overflow(wrap)
+priv fn Encoder.block(mut e: Encoder) -> std.bytes.Bytes {
+    let channels: u64 = e.format.channels.to_u64()
+    let wait: Vec<i32> = std.mem.take(mut e.wait)
+    let n: u64 = wait.len() / channels
+    let bits: u64 = e.bits.to_u64()
+    e.add_up(wait)
+    if e.long != n { e.windows = windows(n); e.long = n }
+    let plans: Vec<Plan> = []
+    for c in 0..channels {
+        let x: Vec<i32> = std.Vec.filled(n, 0i32)
+        for i in 0..n { x[i] = wait[i * channels + c] }
+        plans.push(plan(x, bits, e.windows))
+    }
+    let layout: u64 = channels - 1
+    // With 32 bits, the difference would need 33.
+    if channels == 2 && bits < 32 {
+        let (mid, side): (Vec<i32>, Vec<i32>) = (std.Vec.filled(n, 0i32), std.Vec.filled(n, 0i32))
+        for i in 0..n {
+            let (l, r) = (wait[i * 2], wait[i * 2 + 1])
+            side[i] = l - r
+            mid[i] = ((l.to_i64() + r.to_i64()) >> 1).to_i32()
+        }
+        let m: Plan = plan(mid, bits, e.windows)
+        let s: Plan = plan(side, bits + 1, e.windows)
+        let (a, b) = (plans[0].bits, plans[1].bits)
+        let best: u64 = std.num.min(std.num.min(a + b, a + s.bits), std.num.min(s.bits + b, m.bits + s.bits))
+        if best == a + b {}
+        else if best == a + s.bits { layout = 8; plans[1] = s }
+        else if best == s.bits + b { layout = 9; plans[0] = s }
+        else { layout = 10; plans[0] = m; plans[1] = s }
+    }
+    let w: Writer = Writer {}
+    w.out.reserve(n * channels * bits / 8 + 64)
+    w.put(0xfff8, 16)
+    w.put(if n == BLOCK { 12 } else if n <= 256 { 6 } else { 7 }, 4)
+    let rate: u32 = e.format.rate
+    let hz: u64 = 0
+    for i in 1..12u64 { if HZ[i] == rate { hz = i } }
+    if hz == 0 { hz = if rate % 1000 == 0 && rate <= 255_000 { 12 } else if rate <= 65535 { 13 } else if rate % 10 == 0 { 14 } else { 0 } }
+    w.put(hz, 4)
+    w.put(layout, 4)
+    w.put(match e.bits { 8 => 1, 12 => 2, 16 => 4, 20 => 5, 24 => 6, 32 => 7, _ => 0 }, 3)
+    w.put(0, 1)
+    push_number(e.sizes.len(), mut w)
+    if n != BLOCK { w.put(n - 1, if n <= 256 { 8 } else { 16 }) }
+    if hz == 12 { w.put((rate / 1000).to_u64(), 8) } else if hz == 13 { w.put(rate.to_u64(), 16) } else if hz == 14 { w.put((rate / 10).to_u64(), 16) }
+    let sum: u8 = crc8(w.out)
+    w.put(sum.to_u64(), 8)
+    for p in plans { write(p, mut w) }
+    if w.n > 0 { let left: u64 = 8 - w.n; w.put(0, left) }
+    let sum: u16 = crc16(w.out)
+    w.put(sum.to_u64(), 16)
+    e.sizes.push(w.out.len().to_u32())
+    e.frames += n
+    w.out
+}
+
+/// Adds a block's samples to the sum of all, as bytes with the lowest first.
+priv fn Encoder.add_up(mut e: Encoder, sound: [i32]) {
+    e.raw.clear()
+    match (e.bits + 7) / 8 {
+        1 => for x in sound { e.raw.push(x.to_u8()) },
+        2 => for x in sound { e.raw.push_u16_le(x.to_u16()) },
+        3 => for x in sound { e.raw.push_u24_le(x.to_u32() & 0xff_ffff) },
+        _ => for x in sound { e.raw.push_u32_le(x.to_u32()) },
+    }
+    e.sum.feed(e.raw)
+}
+
+/// A number as UTF-8 writes letters, but with up to 36 bits.
+priv fn push_number(v: u64, mut w: Writer) {
+    if v < 128 { w.put(v, 8); return }
+    let more: u64 = 1
+    while v >> (6 * more + 6 - more) != 0 { more += 1 }
+    w.put((0xff00u64 >> (more + 1) & 255) | v >> (6 * more), 8)
+    for k in 0..more { w.put(128 | v >> (6 * (more - 1 - k)) & 63, 8) }
+}
+
+/// What the samples of a block are multiplied with before looking for weights: a window over all, and one over each half.
+priv fn windows(n: u64) -> Vec<Vec<f64>> {
+    let all: Vec<Vec<f64>> = []
+    if n <= ORDER * 2 { return all }
+    for k in 0..WINDOWS {
+        let (from, to): (u64, u64) = if k == 0 { (0, n) } else if k == 1 { (0, n / 2) } else { (n / 2, n) }
+        let len: u64 = to - from
+        let edge: u64 = std.num.max(len / 4, 1)
+        let w: Vec<f64> = std.Vec.filled(n, 0.0f64)
+        for i in 0..len {
+            let near: u64 = std.num.min(i, len - 1 - i)
+            w[from + i] = if near >= edge { 1.0 } else { 0.5 - 0.5 * std.f64.cos(3.141592653589793 * (near.to_f64() + 0.5) / edge.to_f64()) }
+        }
+        all.push(w)
+    }
+    all
+}
+
+/// Finds the shortest way to write one channel, whose samples have `bits` bits.
+@overflow(wrap)
+priv fn plan(x: Vec<i32>, bits: u64, windows: Vec<Vec<f64>>) -> Plan {
+    let n: u64 = x.len()
+    let (all, same): (i32, bool) = (0, true)
+    for v in x { all = all | v; same = same && v == x[0] }
+    if same { return Plan { kind: 0, width: bits, off: [x[0]], bits: 8 + bits } }
+    let wasted: u64 = (all.to_u32() & (0u32 - all.to_u32())).leading_zeros().to_u64()
+    wasted = 31 - wasted
+    let width: u64 = bits - wasted
+    let s: Vec<i32> = x.clone()
+    if wasted > 0 { for i in 0..n { s[i] = s[i] >> wasted.to_i32() } }
+    let extra: u64 = 8 + wasted
+    let best: Plan = Plan { wasted, width, bits: extra + n * width }
+    // By fixed weights: the one whose errors are smallest.
+    if n > 4 {
+        let sums: [u64; 5] = [0; 5]
+        let (a, b, c, d): (i64, i64, i64, i64) = (0, 0, 0, 0)
+        for i in 0..n {
+            let e0: i64 = s[i].to_i64()
+            let e1: i64 = e0 - a
+            let e2: i64 = e1 - b
+            let e3: i64 = e2 - c
+            let e4: i64 = e3 - d
+            a = e0
+            b = e1
+            c = e2
+            d = e3
+            if i < 4 { continue }
+            sums[0] += e0.abs().to_u64()
+            sums[1] += e1.abs().to_u64()
+            sums[2] += e2.abs().to_u64()
+            sums[3] += e3.abs().to_u64()
+            sums[4] += e4.abs().to_u64()
+        }
+        let order: u64 = 0
+        for k in 1..5u64 { if sums[k] < sums[order] { order = k } }
+        if guess_fixed(s, order) is .Some(off) {
+            let codes: Codes = codes(off, order)
+            let long: u64 = extra + order * width + codes.bits
+            if long < best.bits { best = Plan { kind: 8 + order, order, wasted, width, off, codes, bits: long } }
+        }
+    }
+    let floats: Vec<f64> = std.Vec.filled(n, 0.0f64)
+    for w in windows {
+        for i in 0..n { floats[i] = s[i].to_f64() * w[i] }
+        let .Some(g) = weigh(floats, n, width) else { continue }
+        let (order, weights, shift) = g
+        let .Some(off) = guess(s, order, weights, shift, width) else { continue }
+        let codes: Codes = codes(off, order)
+        let long: u64 = extra + order * (width + PRECISION) + 9 + codes.bits
+        if long < best.bits { best = Plan { kind: 31 + order, order, wasted, width, weights, shift, off, codes, bits: long } }
+    }
+    if best.kind == 1 { best.off = s }
+    best
+}
+
+/// How far off guesses by fixed weights are. None if that's too far to write.
+@overflow(wrap)
+priv fn guess_fixed(s: [i32], order: u64) -> Option<Vec<i32>> {
+    let off: Vec<i32> = s.to_vec()
+    let wrong: i64 = 0
+    for i in order..s.len() {
+        let v: i64 = match order {
+            0 => s[i].to_i64(),
+            1 => s[i].to_i64() - s[i - 1].to_i64(),
+            2 => s[i].to_i64() - 2 * s[i - 1].to_i64() + s[i - 2].to_i64(),
+            3 => s[i].to_i64() - 3 * (s[i - 1].to_i64() - s[i - 2].to_i64()) - s[i - 3].to_i64(),
+            _ => s[i].to_i64() - 4 * (s[i - 1].to_i64() + s[i - 3].to_i64()) + 6 * s[i - 2].to_i64() + s[i - 4].to_i64(),
+        }
+        off[i] = v.to_i32()
+        wrong = wrong | v ^ v.to_i32().to_i64()
+    }
+    if wrong != 0 { .None } else { .Some(off) }
+}
+
+/// The same by own weights.
+@overflow(wrap)
+priv fn guess(s: [i32], order: u64, weights: [i32; 12], shift: u64, width: u64) -> Option<Vec<i32>> {
+    let off: Vec<i32> = s.to_vec()
+    let by: i64 = shift.to_i64()
+    let back: [i32; 12] = [0; 12]
+    for j in 0..order { back[order - 1 - j] = weights[j] }
+    let w: [i32] = back[0..order]
+    // Whether every sum fits 32 bits, which is quicker.
+    let small: bool = width + PRECISION + 4 <= 32
+    let wrong: i64 = 0
+    for i in order..s.len() {
+        let p: [i32] = s[i - order..i]
+        let sum: i64 = 0
+        if small { let t: i32 = 0; for j in 0..order { t += w[j] * p[j] }; sum = t.to_i64() }
+        else { for j in 0..order { sum += w[j].to_i64() * p[j].to_i64() } }
+        let v: i64 = s[i].to_i64() - (sum >> by)
+        off[i] = v.to_i32()
+        wrong = wrong | v ^ v.to_i32().to_i64()
+    }
+    if wrong != 0 { .None } else { .Some(off) }
+}
+
+/// Finds weights for a block under a window: how many, what they are, and by how many bits their sum is too large.
+priv fn weigh(x: [f64], n: u64, width: u64) -> Option<(u64, [i32; 12], u64)> {
+    // How much the block is like itself, some samples later.
+    let like: [f64; 13] = [0.0; 13]
+    for i in 0..ORDER { for k in 0..i + 1 { like[k] = like[k] + x[i] * x[i - k] } }
+    for i in ORDER..n {
+        let v: f64 = x[i]
+        let p: [f64] = x[i - ORDER..i + 1]
+        for k in 0..ORDER + 1 { like[k] = like[k] + v * p[ORDER - k] }
+    }
+    if like[0] <= 0.0 { return .None }
+    // Levinson and Durbin's way from each order to the next.
+    let all: [[f64; 12]; 12] = [[0.0; 12]; 12]
+    let now: [f64; 12] = [0.0; 12]
+    let left: f64 = like[0]
+    let (best, least): (u64, f64) = (0, 1e300)
+    for i in 0..ORDER {
+        let r: f64 = 0.0 - like[i + 1]
+        for j in 0..i { r -= now[j] * like[i - j] }
+        r = r / left
+        now[i] = r
+        for j in 0..i / 2 {
+            let t: f64 = now[j]
+            now[j] = t + r * now[i - 1 - j]
+            now[i - 1 - j] = now[i - 1 - j] + r * t
+        }
+        if i % 2 == 1 { now[i / 2] = now[i / 2] + r * now[i / 2] }
+        left = left * (1.0 - r * r)
+        for j in 0..i + 1 { all[i][j] = 0.0 - now[j] }
+        // About how many bits a block with such errors takes.
+        let each: f64 = if left > 0.0 { std.f64.max(0.5 * std.f64.log2(left * 0.2402265 / n.to_f64()), 0.0) } else { 0.0 }
+        let long: f64 = each * (n - i - 1).to_f64() + ((i + 1) * (width + PRECISION)).to_f64()
+        if long < least { least = long; best = i + 1 }
+        if left <= 0.0 { break }
+    }
+    // As whole numbers. What rounding leaves goes to the next.
+    let top: f64 = 0.0
+    for j in 0..best { top = std.f64.max(top, all[best - 1][j].abs()) }
+    if !(top > 0.0) || !top.is_finite() { return .None }
+    let shift: i64 = PRECISION.to_i64() - 2 - std.f64.floor(std.f64.log2(top)).to_i64()
+    if shift < 0 { return .None }
+    if shift > 15 { shift = 15 }
+    let out: [i32; 12] = [0; 12]
+    let most: f64 = ((1i64 << (PRECISION - 1).to_i64()) - 1).to_f64()
+    let rest: f64 = 0.0
+    for j in 0..best {
+        rest += all[best - 1][j] * (1i64 << shift).to_f64()
+        let v: f64 = std.f64.clamp(std.f64.round(rest), 0.0 - most - 1.0, most)
+        out[j] = v.to_i32()
+        rest -= v
+    }
+    .Some((best, out, shift.to_u64()))
+}
+
+/// The best length for `count` codes that add up to `sum`, and about how many bits they take.
+@inline(always) @overflow(wrap)
+priv fn length(sum: u64, count: u64) -> (u64, u64) {
+    let k: u64 = 0
+    let mean: u64 = sum / std.num.max(count, 1)
+    if mean > 0 { k = 63 - (mean + 1).leading_zeros() }
+    let (best, least): (u64, u64) = (0, std.u64.MAX)
+    for t in (if k > 0 { k - 1 } else { 0 })..std.num.min(k + 2, 31) {
+        let half: u64 = count * ((1u64 << t) - 1) / 2
+        let bits: u64 = count * (t + 1) + (if sum > half { (sum - half) >> t } else { 0 })
+        if bits < least { least = bits; best = t }
+    }
+    (best, least)
+}
+
+/// Divides the errors into parts so that they get short. The first `order` numbers aren't errors, and don't count.
+@overflow(wrap)
+priv fn codes(off: [i32], order: u64) -> Codes {
+    let n: u64 = off.len()
+    let parts: u64 = std.num.min(PARTS, n.to_u32().reverse_bits().leading_zeros().to_u64())
+    while parts > 0 && n >> parts <= order { parts -= 1 }
+    let sums: Vec<u64> = []
+    let each: u64 = n >> parts
+    for p in 0..1u64 << parts {
+        let sum: u64 = 0
+        for v in off[if p == 0 { order } else { p * each }..(p + 1) * each] { sum += ((v << 1) ^ (v >> 31)).to_u32().to_u64() }
+        sums.push(sum)
+    }
+    let best: Codes = Codes { bits: std.u64.MAX }
+    loop {
+        let ks: Vec<u8> = []
+        let (bits, long): (u64, u64) = (6, 0)
+        for p in 0..sums.len() {
+            let (k, b) = length(sums[p], (n >> parts) - (if p == 0 { order } else { 0 }))
+            ks.push(k.to_u8())
+            bits += b
+            long = std.num.max(long, k)
+        }
+        bits += sums.len() * (if long > 14 { 5 } else { 4 })
+        if bits < best.bits { best = Codes { parts, ks, bits } }
+        if parts == 0 { break best }
+        parts -= 1
+        for p in 0..1u64 << parts { sums[p] = sums[p * 2] + sums[p * 2 + 1] }
+        sums.truncate(1u64 << parts)
+        continue
+    }
+}
+
+@overflow(wrap)
+priv fn write(p: Plan, mut w: Writer) {
+    w.put(p.kind << 1 | (if p.wasted > 0 { 1 } else { 0 }), 8)
+    if p.wasted > 0 { w.put(1, p.wasted) }
+    if p.kind < 2 { for v in p.off { w.put(v.to_i64().to_u64(), p.width) }; return }
+    for v in p.off[..p.order] { w.put(v.to_i64().to_u64(), p.width) }
+    if p.kind >= 32 {
+        w.put(PRECISION - 1, 4)
+        w.put(p.shift, 5)
+        for v in p.weights[0..p.order] { w.put(v.to_i64().to_u64(), PRECISION) }
+    }
+    let wide: bool = false
+    for k in p.codes.ks { if k > 14 { wide = true } }
+    w.put(if wide { 1 } else { 0 }, 2)
+    w.put(p.codes.parts, 4)
+    let each: u64 = p.off.len() >> p.codes.parts
+    for i in 0..p.codes.ks.len() {
+        let k: u64 = p.codes.ks[i].to_u64()
+        w.put(k, if wide { 5 } else { 4 })
+        let one: u64 = 1u64 << k
+        for v in p.off[if i == 0 { p.order } else { i * each }..(i + 1) * each] {
+            let u: u64 = ((v << 1) ^ (v >> 31)).to_u32().to_u64()
+            let zeros: u64 = u >> k
+            while zeros > 16 { w.put(0, 16); zeros -= 16 }
+            w.put(one | u & (one - 1), zeros + 1 + k)
+        }
+    }
+}

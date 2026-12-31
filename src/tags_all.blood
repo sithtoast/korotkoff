@@ -1,0 +1,431 @@
+/// All that a file says about its music, and pictures such as the cover: read from FLAC, MP3, MP2, WAV, and Vorbis, Opus and
+/// FLAC in Ogg, and written into all of them but FLAC in Ogg.
+///
+/// The names are those that FLAC and Vorbis use, in capitals, whatever kind of file it is: `TITLE`, `ARTIST`, `ALBUM`,
+/// `ALBUMARTIST`, `COMPOSER`, `GENRE`, `DATE`, `TRACKNUMBER`, `TRACKTOTAL`, `DISCNUMBER`, `DISCTOTAL`, `COMMENT`, and any other.
+namespace korotkoff.tags
+
+@derive(Eq)
+pub struct Field { pub name: str, pub value: str }
+
+pub struct Picture {
+    /// What it shows, as in ID3 and FLAC: 3 is the front cover, 4 the back, 0 anything else.
+    pub kind: u32 = 3,
+    /// Such as `image/jpeg`.
+    pub mime: str = "",
+    pub text: str = "",
+    /// What FLAC says about its size, or 0 where that isn't known.
+    pub width: u32 = 0,
+    pub height: u32 = 0,
+    pub depth: u32 = 0,
+    pub colors: u32 = 0,
+    pub data: Vec<u8> = [],
+}
+
+pub struct Tags {
+    /// In the file's order. A name can be there several times, as for several artists.
+    pub fields: Vec<Field> = [],
+    pub pictures: Vec<Picture> = [],
+}
+
+/// ReplayGain: by how many dB to change the volume, and the largest sample, where 1 is as loud as it gets.
+@derive(Copy)
+pub struct Gain {
+    pub track: Option<f64> = .None,
+    pub track_peak: Option<f64> = .None,
+    pub album: Option<f64> = .None,
+    pub album_peak: Option<f64> = .None,
+}
+
+/// The first value with this name, or nothing.
+pub fn Tags.get(t: Tags, name: str) -> str {
+    for f in t.fields { if std.text.eq_ignore_ascii_case(f.name, name) { return f.value.clone() } }
+    ""
+}
+
+/// All values with this name.
+pub fn Tags.all(t: Tags, name: str) -> Vec<str> { [f.value.clone() for f in t.fields if std.text.eq_ignore_ascii_case(f.name, name)] }
+
+/// Adds a value, next to those that have the same name.
+pub fn Tags.add(mut t: Tags, name: str, value: str) {
+    if !value.is_empty() { t.fields.push(Field { name: std.text.ascii_upper_str(name), value: value.clone() }) }
+}
+
+/// Puts one value in the place of all that have this name, where the first of them was. Without a value they're only removed.
+pub fn Tags.set(mut t: Tags, name: str, value: str) {
+    let kept: Vec<Field> = []
+    let left: bool = !value.is_empty()
+    for f in move std.mem.take(mut t.fields) {
+        if !std.text.eq_ignore_ascii_case(f.name, name) { kept.push(f); continue }
+        if left { kept.push(Field { name: std.text.ascii_upper_str(name), value: value.clone() }); left = false }
+    }
+    t.fields = kept
+    if left { t.add(name, value) }
+}
+
+priv fn number(s: str) -> u64 { std.num.parse_u64(s.trim()) ?? 0 }
+
+/// The number of the track, and how many there are. Either is 0 if the file doesn't say.
+pub fn Tags.track(t: Tags) -> (u64, u64) { (number(t.get("TRACKNUMBER")), number(t.get("TRACKTOTAL"))) }
+/// The same for the disc.
+pub fn Tags.disc(t: Tags) -> (u64, u64) { (number(t.get("DISCNUMBER")), number(t.get("DISCTOTAL"))) }
+
+pub fn Tags.set_track(mut t: Tags, n: u64, total: u64) {
+    t.set("TRACKNUMBER", if n == 0 { "" } else { "$n" })
+    t.set("TRACKTOTAL", if total == 0 { "" } else { "$total" })
+}
+pub fn Tags.set_disc(mut t: Tags, n: u64, total: u64) {
+    t.set("DISCNUMBER", if n == 0 { "" } else { "$n" })
+    t.set("DISCTOTAL", if total == 0 { "" } else { "$total" })
+}
+
+/// The front cover, or else the first picture there is.
+pub fn Tags.cover(t: Tags) -> Option<view Picture> {
+    for p in t.pictures { if p.kind == 3 { return .Some(p) } }
+    t.pictures.get_view(0)
+}
+
+/// A number with or without `dB` after it.
+priv fn level(s: str) -> Option<f64> {
+    let low: str = std.text.ascii_lower_str(s).trim()
+    let bare: str = if low.ends_with("db") { low[..low.len() - 2].trim() } else { low }
+    let x: f64 = std.num.parse_f64(if bare.starts_with("+") { bare[1..].clone() } else { bare }) ?? std.f64.NAN
+    if x.is_finite() { .Some(x) } else { .None }
+}
+
+pub fn Tags.gain(t: Tags) -> Gain {
+    Gain {
+        track: level(t.get("REPLAYGAIN_TRACK_GAIN")), track_peak: level(t.get("REPLAYGAIN_TRACK_PEAK")),
+        album: level(t.get("REPLAYGAIN_ALBUM_GAIN")), album_peak: level(t.get("REPLAYGAIN_ALBUM_PEAK")),
+    }
+}
+
+pub fn Tags.set_gain(mut t: Tags, g: Gain) {
+    t.set("REPLAYGAIN_TRACK_GAIN", if g.track is .Some(x) { decibels(x) } else { "" })
+    t.set("REPLAYGAIN_TRACK_PEAK", if g.track_peak is .Some(x) { std.text.fmt_f64_fixed(x, 6) } else { "" })
+    t.set("REPLAYGAIN_ALBUM_GAIN", if g.album is .Some(x) { decibels(x) } else { "" })
+    t.set("REPLAYGAIN_ALBUM_PEAK", if g.album_peak is .Some(x) { std.text.fmt_f64_fixed(x, 6) } else { "" })
+}
+
+priv fn decibels(x: f64) -> str { "${std.text.fmt_f64_fixed(x, 2)} dB" }
+
+/// Text without control characters, but with its lines.
+priv fn tidy(raw: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for c in raw.chars() { if c == 9 || c == 10 || c >= 32 && c != 127 && !(c >= 128 && c < 160) && c != 0xfeff { let _ = out.push_scalar(c) } }
+    (out.to_str() ?? "").trim()
+}
+
+/// Adds what a file has under some name, by the name that's used here.
+priv fn take(mut t: Tags, name: str, value: str) {
+    let n: str = std.text.ascii_upper_str(name.trim())
+    let v: str = tidy(value)
+    if n.is_empty() || v.is_empty() { return }
+    match n {
+        "ALBUM ARTIST" | "ALBUM_ARTIST" => t.add("ALBUMARTIST", v),
+        "TOTALTRACKS" => t.add("TRACKTOTAL", v),
+        "TOTALDISCS" => t.add("DISCTOTAL", v),
+        "YEAR" => t.add("DATE", v),
+        "TRACKNUMBER" => t.numbers("TRACKNUMBER", "TRACKTOTAL", v),
+        "DISCNUMBER" => t.numbers("DISCNUMBER", "DISCTOTAL", v),
+        _ => t.add(n, v),
+    }
+}
+
+/// Takes `3/12` apart.
+priv fn Tags.numbers(mut t: Tags, name: str, total: str, v: str) {
+    let at: u64 = v.find("/") ?? v.len()
+    t.add(name, v[..at].trim())
+    if at < v.len() { t.add(total, v[at + 1..].trim()) }
+}
+
+/// All that's in a file. If it's of no known kind, or says nothing, that's nothing. `korotkoff.open` takes the file away, so do this first.
+pub fn read(d: [u8]) -> Tags {
+    let t: Tags = Tags {}
+    let skip: u64 = id3v2_len(d)
+    if korotkoff.flac.is_flac(d[skip..]) { read_flac(d[skip..], mut t); return t }
+    if korotkoff.ogg.is_ogg(d) { read_ogg(d, mut t); return t }
+    if korotkoff.wav.is_wav(d) { read_wav(d, mut t); return t }
+    read_id3(d, mut t)
+    let old: korotkoff.pcm.Info = korotkoff.pcm.Info { kind: "", format: korotkoff.pcm.Format { rate: 0, channels: 0 } }
+    if has_id3v1(d) {
+        read_id3v1(d, mut old)
+        let e: [u8] = d[d.len() - 128..]
+        for (name, value) in [("TITLE", old.title.clone()), ("ARTIST", old.artist.clone()), ("ALBUM", old.album.clone()), ("DATE", latin1(e[93..97]))] {
+            if t.get(name).is_empty() { t.add(name, value) }
+        }
+        let numbered: bool = e[125] == 0 && e[126] != 0
+        if t.get("COMMENT").is_empty() { t.add("COMMENT", latin1(e[97..if numbered { 125u64 } else { 127 }])) }
+        if t.get("TRACKNUMBER").is_empty() && numbered { t.add("TRACKNUMBER", "${e[126]}") }
+        if t.get("GENRE").is_empty() && e[127].to_u64() < GENRES.len() { t.add("GENRE", GENRES[e[127].to_u64()]) }
+    }
+    t
+}
+
+/// The body of a Vorbis comment block. Answers who made the file.
+priv fn read_comments(d: [u8], opus: bool, mut t: Tags) -> str {
+    if d.len() < 8 { return "" }
+    let vendor: u64 = std.bytes.load_u32_le(d, 0).to_u64()
+    if vendor > d.len() - 8 { return "" }
+    let count: u64 = std.bytes.load_u32_le(d, 4 + vendor).to_u64()
+    loop (at: u64 = 8 + vendor, n: u64 = 0) {
+        if n >= count || at + 4 > d.len() { break }
+        let len: u64 = std.bytes.load_u32_le(d, at).to_u64()
+        if len > d.len() - at - 4 { break }
+        let entry: [u8] = d[at + 4..at + 4 + len]
+        let to: u64 = 0
+        while to < len && entry[to] != '=' { to += 1 }
+        if to < len {
+            let name: str = std.text.ascii_upper_str(std.text.from_utf8_lossy(entry[..to]))
+            if name == "METADATA_BLOCK_PICTURE" {
+                if picture(std.enc.base64_decode_vec(entry[to + 1..], .Standard) ?? []) is .Some(p) { t.pictures.push(p) }
+            }
+            else if opus && (name == "R128_TRACK_GAIN" || name == "R128_ALBUM_GAIN") {
+                // Opus counts in 256ths, and from 5 dB lower than ReplayGain does.
+                let x: Option<f64> = level(std.text.from_utf8_lossy(entry[to + 1..]))
+                if x is .Some(by) { t.add("REPLAYGAIN_${name[5..10]}_GAIN", decibels(by / 256.0 + 5.0)) }
+            }
+            else { take(mut t, name, std.text.from_utf8_lossy(entry[to + 1..])) }
+        }
+        continue(at + 4 + len, n + 1)
+    }
+    std.text.from_utf8_lossy(d[4..4 + vendor])
+}
+
+/// The body of a FLAC picture block.
+priv fn picture(d: [u8]) -> Option<Picture> {
+    if d.len() < 32 { return .None }
+    let a: u64 = std.bytes.load_u32_be(d, 4).to_u64()
+    if a > d.len() - 32 { return .None }
+    let b: u64 = std.bytes.load_u32_be(d, 8 + a).to_u64()
+    if b > d.len() - 32 - a { return .None }
+    let at: u64 = 12 + a + b
+    let n: u64 = std.bytes.load_u32_be(d, at + 16).to_u64()
+    if n > d.len() - at - 20 { return .None }
+    .Some(Picture {
+        kind: std.bytes.load_u32_be(d, 0), mime: clean(std.text.from_utf8_lossy(d[8..8 + a])), text: tidy(std.text.from_utf8_lossy(d[12 + a..at])),
+        width: std.bytes.load_u32_be(d, at), height: std.bytes.load_u32_be(d, at + 4), depth: std.bytes.load_u32_be(d, at + 8), colors: std.bytes.load_u32_be(d, at + 12),
+        data: d[at + 20..at + 20 + n].to_vec(),
+    })
+}
+
+priv fn read_block(kind: u8, body: [u8], mut t: Tags) -> str {
+    if kind == 4 { return read_comments(body, false, mut t) }
+    if kind == 6 && picture(body) is .Some(p) { t.pictures.push(p) }
+    ""
+}
+
+/// Answers who made the file.
+priv fn read_flac(d: [u8], mut t: Tags) -> str {
+    let by: str = ""
+    loop (at: u64 = 4) {
+        if at + 4 > d.len() { break }
+        let len: u64 = std.bytes.load_u24_be(d, at + 1).to_u64()
+        if len > d.len() - at - 4 { break }
+        let kind: u8 = d[at] & 127
+        let said: str = read_block(kind, d[at + 4..at + 4 + len], mut t)
+        if kind == 4 { by = said }
+        if (d[at] & 128) != 0 { break }
+        continue(at + 4 + len)
+    }
+    by
+}
+
+priv fn read_ogg(d: [u8], mut t: Tags) {
+    let .Some(s) = korotkoff.ogg.start(d) else { return }
+    let p: [u8] = s.packets[1]
+    if korotkoff.ogg.is_flac(s.packets[0]) {
+        for k in 1..s.packets.len() { if s.packets[k].len() >= 4 { let _ = read_block(s.packets[k][0] & 127, s.packets[k][4..], mut t) } }
+    }
+    else if korotkoff.ogg.is_vorbis(s.packets[0]) { if p.len() >= 7 { let _ = read_comments(p[7..], false, mut t) } }
+    else if p.len() >= 8 { let _ = read_comments(p[8..], true, mut t) }
+}
+
+priv const INFO: [(str, str); 9] = [
+    ("INAM", "TITLE"), ("IART", "ARTIST"), ("IPRD", "ALBUM"), ("IGNR", "GENRE"), ("ICRD", "DATE"), ("ICMT", "COMMENT"), ("ITRK", "TRACKNUMBER"),
+    ("IPRT", "TRACKNUMBER"), ("ICOP", "COPYRIGHT"),
+]
+
+priv fn is_id3(id: [u8]) -> bool { id.eq(b"id3 ") || id.eq(b"ID3 ") }
+
+priv fn read_wav(d: [u8], mut t: Tags) {
+    let short: Tags = Tags {}
+    loop (at: u64 = 12) {
+        if at + 8 > d.len() { break }
+        let len: u64 = std.num.min(std.bytes.load_u32_le(d, at + 4).to_u64(), d.len() - at - 8)
+        let body: [u8] = d[at + 8..at + 8 + len]
+        if is_id3(d[at..at + 4]) { read_id3(body, mut t) }
+        else if d[at..at + 4].eq(b"LIST") && len >= 4 && body[0..4].eq(b"INFO") {
+            loop (i: u64 = 4) {
+                if i + 8 > len { break }
+                let n: u64 = std.bytes.load_u32_le(body, i + 4).to_u64()
+                if n > len - i - 8 { break }
+                let raw: [u8] = body[i + 8..i + 8 + n]
+                for (id, name) in INFO {
+                    if body[i..i + 4].eq(std.bytes.of_str(id)) { take(mut short, name, if raw.is_valid_utf8() { std.text.from_utf8_lossy(raw) } else { raw_latin1(raw) }) }
+                }
+                continue(i + 8 + n + (n & 1))
+            }
+        }
+        continue(at + 8 + len + (len & 1))
+    }
+    // The short list only counts for what ID3 doesn't say.
+    let had: Vec<str> = [f.name.clone() for f in t.fields]
+    for f in short.fields { if !had.contains(f.name) { t.add(f.name, f.value) } }
+}
+
+/// Changes what a file says about its music to `t`, and answers the new file. The sound stays the same, bit by bit.
+///
+/// What else is in there stays, but for a second tag of an older kind (ID3v1), and room that was kept free.
+pub fn write(d: [u8], t: Tags) -> Vec<u8> fails { korotkoff.pcm.Error } {
+    for f in t.fields {
+        let good: bool = !f.name.is_empty()
+        let raw: [u8] = f.name
+        for c in raw { if c < 32 || c > 125 || c == '=' { good = false } }
+        if !good { fail korotkoff.pcm.Error { why: "\"${clean(f.name)}\" can't be the name of a tag" } }
+    }
+    let skip: u64 = id3v2_len(d)
+    if korotkoff.flac.is_flac(d[skip..]) { return write_flac(d[skip..], t)? }
+    if korotkoff.ogg.is_ogg(d) { return write_ogg(d, t)? }
+    if korotkoff.wav.is_wav(d) { return write_wav(d, t)? }
+    // More than one tag can be in front, and zeros.
+    let from: u64 = skip
+    while id3v2_len(d[from..]) > 0 { from += id3v2_len(d[from..]) }
+    while from < d.len() && d[from] == 0 { from += 1 }
+    if !korotkoff.mp3.is_frame(d[from..]) && !korotkoff.mp2.is_frame(d[from..]) { fail korotkoff.pcm.Error { why: "tags can't be written into this kind of file" } }
+    let to: u64 = if has_id3v1(d[from..]) { d.len() - 128 } else { d.len() }
+    let out: Vec<u8> = write_id3(t, d)?
+    out.push_bytes(d[from..to])
+    out
+}
+
+/// The body of a Vorbis comment block.
+priv fn comments(by: str, t: Tags, ogg: bool, opus: bool) -> Vec<u8> {
+    let all: Vec<Vec<u8>> = []
+    for f in t.fields {
+        let gain: bool = f.name == "REPLAYGAIN_TRACK_GAIN" || f.name == "REPLAYGAIN_ALBUM_GAIN"
+        if opus && f.name.starts_with("REPLAYGAIN_") {
+            // Opus has its own way to say this, and none for the largest sample.
+            if gain && level(f.value) is .Some(x) {
+                let n: i64 = std.f64.clamp(std.f64.round((x - 5.0) * 256.0), -32768.0, 32767.0).to_i64()
+                all.push(std.bytes.of_str("R128_${f.name[11..16]}_GAIN=$n"))
+            }
+            continue
+        }
+        all.push(std.bytes.of_str("${f.name}=${f.value}"))
+    }
+    if ogg { for p in t.pictures { all.push(std.bytes.of_str("METADATA_BLOCK_PICTURE=${std.enc.base64_str(block_picture(p), .Standard)}")) } }
+    let out: Vec<u8> = []
+    out.push_u32_le(by.len().to_u32())
+    out.push_str(by)
+    out.push_u32_le(all.len().to_u32())
+    for e in all { out.push_u32_le(e.len().to_u32()); out.push_bytes(e) }
+    out
+}
+
+/// The body of a FLAC picture block.
+priv fn block_picture(p: Picture) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(p.data.len() + 100)
+    out.push_u32_be(p.kind)
+    out.push_u32_be(p.mime.len().to_u32())
+    out.push_str(p.mime)
+    out.push_u32_be(p.text.len().to_u32())
+    out.push_str(p.text)
+    for n in [p.width, p.height, p.depth, p.colors, p.data.len().to_u32()] { out.push_u32_be(n) }
+    out.push_bytes(p.data)
+    out
+}
+
+/// Adds the blocks that a FLAC file has for this, and some room for changes, which ends what's in front of the sound.
+pub fn push_flac(by: str, t: Tags, mut out: Vec<u8>) fails { korotkoff.pcm.Error } {
+    push_block(4, comments(by, t, false, false), mut out)?
+    for p in t.pictures { push_block(6, block_picture(p), mut out)? }
+    push_block(129, std.Vec.filled(4096, 0u8), mut out)?
+}
+
+priv fn push_block(kind: u8, body: [u8], mut out: Vec<u8>) fails { korotkoff.pcm.Error } {
+    if body.len() > 0xff_ffff { fail korotkoff.pcm.Error { why: "FLAC has no room for a picture or text of 16 MB or more" } }
+    out.push(kind)
+    out.push_u24_be(body.len().to_u32())
+    out.push_bytes(body)
+}
+
+priv fn write_flac(d: [u8], t: Tags) -> Vec<u8> fails { korotkoff.pcm.Error } {
+    let old: Tags = Tags {}
+    let by: str = read_flac(d, mut old)
+    let out: Vec<u8> = Vec.with_capacity(d.len() + 8192)
+    out.push_str("fLaC")
+    let audio: u64 = loop (at: u64 = 4) {
+        if at + 4 > d.len() { fail korotkoff.pcm.Error { why: "it's cut off before the sound starts" } }
+        let len: u64 = std.bytes.load_u24_be(d, at + 1).to_u64()
+        if len > d.len() - at - 4 { fail korotkoff.pcm.Error { why: "it's cut off before the sound starts" } }
+        let kind: u8 = d[at] & 127
+        if kind != 1 && kind != 4 && kind != 6 { push_block(kind, d[at + 4..at + 4 + len], mut out)? }
+        if (d[at] & 128) != 0 { break at + 4 + len }
+        continue(at + 4 + len)
+    }
+    push_flac(by, t, mut out)?
+    out.push_bytes(d[audio..])
+    out
+}
+
+priv fn write_ogg(d: [u8], t: Tags) -> Vec<u8> fails { korotkoff.pcm.Error } {
+    let .Some(s) = korotkoff.ogg.start(d) else { fail korotkoff.pcm.Error { why: "its start is damaged" } }
+    if korotkoff.ogg.is_flac(s.packets[0]) { fail korotkoff.pcm.Error { why: "tags can't be written into FLAC in Ogg yet" } }
+    if !s.tidy { fail korotkoff.pcm.Error { why: "it has more in it than sound" } }
+    let opus: bool = !korotkoff.ogg.is_vorbis(s.packets[0])
+    let head: str = if opus { "OpusTags" } else { "\x03vorbis" }
+    let old: Tags = Tags {}
+    let by: str = if s.packets[1].len() < head.len() { "" } else { read_comments(s.packets[1][head.len()..], opus, mut old) }
+    let first: Vec<u8> = std.bytes.of_str(head)
+    first.push_bytes(comments(by, t, true, opus))
+    if !opus { first.push(1) }
+    let packets: Vec<Vec<u8>> = [first]
+    for k in 2..s.packets.len() { packets.push(s.packets[k].clone()) }
+    korotkoff.ogg.replace(d, s, packets)
+}
+
+priv fn write_wav(d: [u8], t: Tags) -> Vec<u8> fails { korotkoff.pcm.Error } {
+    if !d[0..4].eq(b"RIFF") { fail korotkoff.pcm.Error { why: "tags can't be written into WAV files over 4 GB" } }
+    let out: Vec<u8> = Vec.with_capacity(d.len() + 4096)
+    out.push_bytes(d[..12])
+    let old: Vec<u8> = []
+    loop (at: u64 = 12) {
+        if at + 8 > d.len() { break }
+        let len: u64 = std.bytes.load_u32_le(d, at + 4).to_u64()
+        if len > d.len() - at - 8 { fail korotkoff.pcm.Error { why: "it isn't a complete WAV file" } }
+        let end: u64 = std.num.min(at + 8 + len + (len & 1), d.len())
+        if is_id3(d[at..at + 4]) { old = d[at + 8..at + 8 + len].to_vec() }
+        else if !(d[at..at + 4].eq(b"LIST") && len >= 4 && d[at + 8..at + 12].eq(b"INFO")) {
+            out.push_bytes(d[at..end])
+            if out.len() % 2 == 1 { out.push(0) }
+        }
+        continue(end)
+    }
+    // Most programs only know the short list, which can't hold everything.
+    let list: Vec<u8> = std.bytes.of_str("INFO")
+    for (id, name) in INFO {
+        let v: str = t.get(name)
+        if v.is_empty() || id == "IPRT" { continue }
+        list.push_str(id)
+        list.push_u32_le((v.len() + 1).to_u32())
+        list.push_str(v)
+        list.push(0)
+        if list.len() % 2 == 1 { list.push(0) }
+    }
+    if list.len() > 4 { push_chunk("LIST", list, mut out) }
+    let id3: Vec<u8> = write_id3(t, old)?
+    if !id3.is_empty() { push_chunk("id3 ", id3, mut out) }
+    if out.len() - 8 > 0xffff_ffff { fail korotkoff.pcm.Error { why: "a WAV file can't have more than 4 GB" } }
+    let size: Vec<u8> = []
+    size.push_u32_le((out.len() - 8).to_u32())
+    out.copy_from_slice(4, size, 0, 4)
+    out
+}
+
+priv fn push_chunk(id: str, body: [u8], mut out: Vec<u8>) {
+    out.push_str(id)
+    out.push_u32_le(body.len().to_u32())
+    out.push_bytes(body)
+    if body.len() % 2 == 1 { out.push(0) }
+}

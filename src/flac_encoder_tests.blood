@@ -1,0 +1,134 @@
+/// FLAC there and back, in depths that the official program doesn't take. test/flac_test.py has it check the others.
+namespace korotkoff.flac_encoder_tests
+
+/// Something like music, something like noise, and silence, of `bits` bits.
+priv fn sound(bits: u32, channels: u64, frames: u64, kind: u64) -> Vec<i32> {
+    let all: Vec<i32> = []
+    let half: i64 = 1i64 << (bits - 1).to_i64()
+    let seed: u64 = bits.to_u64() * 77 + kind
+    for i in 0..frames {
+        for c in 0..channels {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            let noise: i64 = (seed >> 33).to_i64() % (2 * half) - half
+            let wave: i64 = (std.f64.sin(i.to_f64() * 0.03 * (c + 1).to_f64()) * (half - 1).to_f64() * 0.8).to_i64() + noise / 64
+            all.push((match kind { 0 => noise, 1 => std.num.clamp(wave, 0 - half, half - 1), 2 => if noise > 0 { half - 1 } else { 0 - half }, _ => if i < 5000 { 0 } else { noise / 8 * 4 } }).to_i32())
+        }
+    }
+    all
+}
+
+test "FLAC of any depth comes back just the same" {
+    for bits in 4..33u32 {
+        for channels in 1..4u64 {
+            for kind in 0..4u64 {
+                let x: Vec<i32> = sound(bits, channels, 5000 + bits.to_u64(), kind)
+                let file: Vec<u8> = korotkoff.flac.file(x, korotkoff.pcm.Format { rate: 44100, channels: channels.to_u32() }, bits, korotkoff.tags.Tags {})?
+                let s = korotkoff.open(file)?
+                assert s.sum_up()
+                assert s.info.bits == bits && s.info.frames == 5000 + bits.to_u64() && s.is_exact()
+                let out: Vec<i32> = []
+                while s.next_exact(mut out)? > 0 {}
+                assert s.bad() == 0 && out == x && s.sum_fits() == .Some(true)
+            }
+        }
+    }
+}
+
+test "packets work without a file, and in pieces of any size" {
+    let x: Vec<i32> = sound(16, 2, 10000, 1)
+    let e = korotkoff.flac.encoder(48000, 2, 16)?
+    let packets: Vec<std.bytes.Bytes> = []
+    let at: u64 = 0
+    let step: u64 = 1
+    while at < x.len() { let to: u64 = std.num.min(at + step, x.len()); e.feed(x[at..to], mut packets); at = to; step = step * 3 % 7001 }
+    assert packets.len() == 2
+    e.finish(mut packets)
+    assert packets.len() == 3 && e.frames == 10000
+    let d = korotkoff.flac.open(e.setup())?
+    let out: Vec<i32> = []
+    for p in packets { let _ = d.feed_exact(p, mut out) }
+    assert d.bad == 0 && d.info.frames == 10000 && out == x
+    // As floats it's the same sound.
+    let d = korotkoff.flac.open(e.setup())?
+    let floats: Vec<f32> = []
+    for p in packets { let _ = d.feed(p, mut floats) }
+    let back: Vec<i32> = []
+    korotkoff.pcm.round(floats, 16, mut back)
+    assert back == x
+}
+
+test "what's too loud is cut off, and odd formats are refused" {
+    let e = korotkoff.flac.encoder(8000, 1, 8)?
+    let packets: Vec<std.bytes.Bytes> = []
+    e.feed([500, -500, 127, -128, 3], mut packets)
+    e.finish(mut packets)
+    let d = korotkoff.flac.open(e.setup())?
+    let out: Vec<i32> = []
+    assert d.feed_exact(packets[0], mut out) == 5 && out == [127, -128, 127, -128, 3]
+    for (channels, bits) in [(0u32, 16u32), (9, 16), (2, 3), (2, 33)] {
+        let refused: bool = try { let _ = korotkoff.flac.encoder(44100, channels, bits)?; false } catch { korotkoff.pcm.Error { .. } => true }
+        assert refused
+    }
+    let back: Vec<i32> = []
+    korotkoff.pcm.round([1.0f32, -1.0, 0.5, 2.0, std.f32.NAN], 32, mut back)
+    assert back == [2147483647, -2147483647 - 1, 1073741824, 2147483647, 0]
+}
+
+test "MD5 is as its inventor has it" {
+    for (text, sum) in [("", "d41d8cd98f00b204e9800998ecf8427e"), ("abc", "900150983cd24fb0d6963f7d28e17f72"),
+        ("12345678901234567890123456789012345678901234567890123456789012345678901234567890", "57edf4a22be3c955ac49da2e2107b67a")] {
+        let s = korotkoff.md5.Sum.new()
+        let d: Vec<u8> = std.bytes.of_str(text)
+        for b in d { s.feed([b]) }
+        let want: Vec<u8> = []
+        let _ = want.push_hex_decoded(sum)?
+        assert want.view_of().eq(s.done())
+    }
+}
+
+test "only files with whole numbers give them" {
+    let x: [u8; 48] = b"RIFF\x28\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x03\x00\x01\x00\x40\x1f\x00\x00\x00\x7d\x00\x00\x04\x00\x20\x00data\x04\x00\x00\x00\x00\x00\x80\x3f"
+    let s = korotkoff.open(x.to_vec())?
+    let out: Vec<i32> = []
+    let refused: bool = try { let _ = s.next_exact(mut out)?; false } catch { korotkoff.pcm.Error { .. } => true }
+    assert !s.is_exact() && refused
+    let floats: Vec<f32> = []
+    assert s.next(mut floats) == 1 && floats[0] == 1.0
+}
+
+priv fn all(mut s: korotkoff.Song) -> u64 {
+    let (n, out): (u64, Vec<f32>) = (0, [])
+    loop { let k: u64 = s.next(mut out); if k == 0 { return n }; n += k; out.clear() }
+}
+
+test "the sum tells what the checksums of frames can't" {
+    let x: Vec<i32> = sound(16, 2, 20000, 1)
+    let e = korotkoff.flac.encoder(44100, 2, 16)?
+    let packets: Vec<std.bytes.Bytes> = []
+    e.feed(x, mut packets)
+    e.finish(mut packets)
+    let head: Vec<u8> = e.start(korotkoff.tags.Tags {})?
+    // Without the third packet, and with all of them.
+    for leave in [2u64, 99] {
+        let file: Vec<u8> = head.clone()
+        for i in 0..packets.len() { if i != leave { file.push_bytes(packets[i]) } }
+        let s = korotkoff.open(file)?
+        assert s.sum_up() && s.sum_fits().is_none()
+        let n: u64 = all(mut s)
+        assert s.bad() == 0 && n == (if leave == 2 { 20000 - korotkoff.flac.BLOCK } else { 20000 }) && s.sum_fits() == .Some(leave != 2)
+        // After a jump it's not known, and it's too late to ask. From the start it works again.
+        s.seek(9000)
+        assert !s.sum_up() && all(mut s) > 0 && s.sum_fits().is_none()
+        s.seek(0)
+        assert s.sum_up() && all(mut s) == n && s.sum_fits() == .Some(leave != 2)
+        // It isn't known if nobody asks.
+        s.seek(0)
+        assert all(mut s) == n && s.sum_fits().is_none()
+    }
+    // A file that doesn't say, which has zeros there.
+    let file: Vec<u8> = head.clone()
+    for i in 26..42u64 { file[i] = 0 }
+    for p in packets { file.push_bytes(p) }
+    let s = korotkoff.open(file)?
+    assert !s.sum_up() && all(mut s) == 20000 && s.sum_fits().is_none()
+}

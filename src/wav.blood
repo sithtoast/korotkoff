@@ -78,6 +78,26 @@ pub fn Decoder.next(mut w: Decoder, d: [u8], mut out: Vec<f32>) -> u64 {
     n
 }
 
+/// The same with the whole numbers that are in the file, `info.bits` wide. A file of floats has none, and gives 0.
+pub fn Decoder.next_exact(mut w: Decoder, d: [u8], mut out: Vec<i32>) -> u64 {
+    if w.float { return 0 }
+    let n: u64 = std.num.min(BLOCK, w.info.frames - w.pos)
+    let from: u64 = w.data + w.pos * w.frame
+    let raw: [u8] = d[from..from + n * w.frame]
+    let count: u64 = n * w.info.format.channels.to_u64()
+    match w.width {
+        1 => for i in 0..count { out.push(raw[i].to_i32() - 128) },
+        2 => for i in 0..count { out.push(std.bytes.load_i16_le(raw, i * 2).to_i32()) },
+        3 => for i in 0..count { out.push(std.bytes.load_i24_le(raw, i * 3)) },
+        _ => for i in 0..count { out.push(std.bytes.load_i32_le(raw, i * 4)) },
+    }
+    w.pos += n
+    n
+}
+
+/// Whether the samples in the file are whole numbers.
+pub fn Decoder.is_exact(w: Decoder) -> bool { !w.float }
+
 /// A float file can hold anything; what isn't a number is silence.
 priv fn sane(x: f32) -> f32 { if x >= -16.0 && x <= 16.0 { x } else { 0.0 } }
 

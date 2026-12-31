@@ -1,0 +1,63 @@
+/// Tags in small files made here. test/tags_test.py has larger ones, and other programs that read them.
+namespace korotkoff.tags_tests
+
+priv fn some() -> korotkoff.tags.Tags {
+    let t = korotkoff.tags.Tags {}
+    t.add("title", "Blut & Bögen")
+    t.add("ARTIST", "One")
+    t.add("ARTIST", "Two")
+    t.set_track(3, 12)
+    t.set_gain(korotkoff.tags.Gain { track: .Some(-7.031), track_peak: .Some(0.98) })
+    t.pictures.push(korotkoff.tags.Picture { mime: "image/png", text: "front", data: [1, 0, 255, 0, 254, 3] })
+    t
+}
+
+priv fn same(a: korotkoff.tags.Tags, b: korotkoff.tags.Tags) -> bool {
+    a.fields == b.fields && a.pictures.len() == b.pictures.len() && a.pictures[0].data == b.pictures[0].data && a.pictures[0].mime == b.pictures[0].mime && a.pictures[0].text == b.pictures[0].text
+}
+
+test "a name can have several values, and one takes their place" {
+    let t = some()
+    assert t.get("Title") == "Blut & Bögen" && t.all("artist") == ["One", "Two"] && t.track() == (3, 12) && t.disc() == (0, 0)
+    assert t.get("REPLAYGAIN_TRACK_GAIN") == "-7.03 dB" && (t.gain().track ?? 0.0) == -7.03 && t.gain().album.is_none()
+    t.set("artist", "Three")
+    assert t.all("ARTIST") == ["Three"] && t.fields[1].name == "ARTIST"
+    t.set("artist", "")
+    assert t.get("artist") == "" && t.fields[1].name == "TRACKNUMBER"
+}
+
+test "FLAC keeps its tags and its sound" {
+    let x: Vec<i32> = [(i % 100).to_i32() for i in 0..5000u64]
+    let file = korotkoff.flac.file(x, korotkoff.pcm.Format { rate: 8000, channels: 1 }, 16, some())?
+    assert same(korotkoff.tags.read(file), some())
+    let t = some()
+    t.set("TITLE", "Another")
+    let next = korotkoff.tags.write(file, t)?
+    assert same(korotkoff.tags.read(next), t) && next.len() == file.len() - ("Blut & Bögen".len() - "Another".len())
+    let s = korotkoff.open(next)?
+    let out: Vec<i32> = []
+    while s.next_exact(mut out)? > 0 {}
+    assert out == x && s.info.title == "Another"
+}
+
+test "WAV and MP3 keep them, too" {
+    let wav: Vec<u8> = b"RIFF\x2c\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x40\x1f\x00\x00\x80\x3e\x00\x00\x02\x00\x10\x00data\x08\x00\x00\x00\x00\x00\x00\x40\x00\x80\x00\xc0".to_vec()
+    let next = korotkoff.tags.write(wav, some())?
+    assert same(korotkoff.tags.read(next), some())
+    let s = korotkoff.open(next)?
+    assert s.info.frames == 4 && s.info.title == "Blut & Bögen"
+    // What starts like a frame of MP3 is enough here.
+    let mp3: Vec<u8> = [0xff, 0xfb, 0x14, 0xc4, 0, 0, 0, 0]
+    let next = korotkoff.tags.write(mp3, some())?
+    assert same(korotkoff.tags.read(next), some()) && next[next.len() - 8..].eq(mp3)
+    assert korotkoff.tags.write(next, korotkoff.tags.Tags {})? == mp3
+}
+
+test "a wrong name, and files of no known kind, are refused" {
+    let t = korotkoff.tags.Tags {}
+    t.add("A=B", "x")
+    for (file, tags) in [(b"\xff\xfb\x14\xc4\x00\x00\x00\x00".to_vec(), t), (b"just some words".to_vec(), some())] {
+        let refused: bool = try { let _ = korotkoff.tags.write(file, tags)?; false } catch { korotkoff.pcm.Error { .. } => true }
+        assert refused
+    }
+}

@@ -1,4 +1,4 @@
-/// Decodes a file of sound into a WAV file of 32-bit floats. It takes MP2, MP3, FLAC, WAV, and Vorbis, Opus or FLAC in Ogg.
+/// Decodes a file of sound into a WAV file: of whole numbers if that's what is in there, as with FLAC, and else of 32-bit floats. It takes MP2, MP3, FLAC, WAV, and Vorbis, Opus or FLAC in Ogg.
 /// AAC as radio stations send it (`.aac`) goes packet by packet, as sound from a film would.
 ///
 ///   decode IN OUT.wav
@@ -28,35 +28,70 @@ fn aac(d: [u8], all: Vec<(u64, u64)>, mut sound: Vec<f32>) -> (korotkoff.pcm.Inf
     (s.info.clone(), s.bad)
 }
 
-fn any(move d: Vec<u8>, mut sound: Vec<f32>) -> (korotkoff.pcm.Info, u64) fails { korotkoff.pcm.Error } {
-    let all: Vec<(u64, u64)> = packets(d)
-    if !all.is_empty() { return aac(d, all, mut sound)? }
-    let s = korotkoff.open(move d)?
-    while s.next(mut sound) > 0 {}
-    (s.info.clone(), s.bad())
+/// The start of a WAV file. `tag` is 1 for whole numbers, and 3 for floats.
+fn head(tag: u16, bits: u32, f: korotkoff.pcm.Format, samples: u64) -> std.bytes.Bytes fails { korotkoff.pcm.Error } {
+    let each: u32 = (bits + 7) / 8
+    let size: u64 = samples * each.to_u64()
+    if size > 0xffff_ffff - 37 { fail korotkoff.pcm.Error { why: "it has more sound than the 4 GB that a WAV file can hold" } }
+    let out = std.bytes.Bytes.with_capacity(45 + size)
+    out.push_str("RIFF")
+    out.push_u32_le((size + (size & 1) + 36).to_u32())
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(tag)
+    out.push_u16_le(f.channels.to_u16())
+    out.push_u32_le(f.rate)
+    out.push_u32_le(f.rate * f.channels * each)
+    out.push_u16_le((f.channels * each).to_u16())
+    out.push_u16_le((each * 8).to_u16())
+    out.push_str("data")
+    out.push_u32_le(size.to_u32())
+    out
+}
+
+fn floats(sound: [f32], f: korotkoff.pcm.Format) -> std.bytes.Bytes fails { korotkoff.pcm.Error } {
+    let out = head(3, 32, f, sound.len())?
+    for x in sound { out.push_u32_le(x.to_bits()) }
+    out
+}
+
+/// Those that don't fill their bytes, as with 20 bits, go to the top of them.
+fn whole(sound: [i32], bits: u32, f: korotkoff.pcm.Format) -> std.bytes.Bytes fails { korotkoff.pcm.Error } {
+    let out = head(1, bits, f, sound.len())?
+    let up: i32 = ((8 - bits % 8) % 8).to_i32()
+    for x in sound {
+        let v: u32 = (x << up).to_u32()
+        match (bits + 7) / 8 { 1 => out.push_byte(((v & 255) ^ 128).to_u8()), 2 => out.push_u16_le((v & 0xffff).to_u16()), 3 => out.push_u24_le(v & 0xff_ffff), _ => out.push_u32_le(v) }
+    }
+    if out.len() % 2 == 1 { out.push_byte(0) }
+    out
 }
 
 fn run(from: str, to: str) needs { std.sys.Fs, std.sys.Stdio } fails { korotkoff.pcm.Error, std.sys.IoError } {
+    let d: Vec<u8> = std.sys.Fs.read(from)?
     let sound: Vec<f32> = []
-    let (info, bad) = any(std.sys.Fs.read(from)?, mut sound)?
-    let (rate, channels, size) = (info.format.rate, info.format.channels, sound.len() * 4)
-    if size > 0xffff_ffff - 36 { fail korotkoff.pcm.Error { why: "it has more sound than the 4 GB that a WAV file can hold" } }
-    let out = std.bytes.Bytes.with_capacity(44 + size)
-    out.push_str("RIFF")
-    out.push_u32_le((size + 36).to_u32())
-    out.push_str("WAVEfmt ")
-    out.push_u32_le(16)
-    out.push_u16_le(3)
-    out.push_u16_le(channels.to_u16())
-    out.push_u32_le(rate)
-    out.push_u32_le(rate * channels * 4)
-    out.push_u16_le((channels * 4).to_u16())
-    out.push_u16_le(32)
-    out.push_str("data")
-    out.push_u32_le(size.to_u32())
-    for x in sound { out.push_u32_le(x.to_bits()) }
+    let all: Vec<(u64, u64)> = packets(d)
+    let says: str = ""
+    let (info, bad, out) = if !all.is_empty() {
+        let (info, bad) = aac(d, all, mut sound)?
+        let out = floats(sound, info.format)?
+        (info, bad, out)
+    } else {
+        let s = korotkoff.open(d)?
+        let _ = s.sum_up()
+        let out = if s.is_exact() {
+            let exact: Vec<i32> = []
+            while s.next_exact(mut exact)? > 0 {}
+            whole(exact, s.info.bits, s.info.format)?
+        } else {
+            while s.next(mut sound) > 0 {}
+            floats(sound, s.info.format)?
+        }
+        says = match s.sum_fits() { .Some(true) => ", its sum (MD5) fits", .Some(false) => ", its sum (MD5) doesn't fit", .None => "" }
+        (s.info.clone(), s.bad(), out)
+    }
     std.sys.Fs.write_atomic(to, out)?
-    std.sys.Stdio.write_out("${info.kind}, $rate Hz, $channels channels, $bad damaged\n")?
+    std.sys.Stdio.write_out("${info.kind}, ${info.format.rate} Hz, ${info.format.channels} channels, $bad damaged$says\n")?
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {

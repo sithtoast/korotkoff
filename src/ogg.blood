@@ -145,3 +145,129 @@ pub fn read(d: [u8]) -> Body fails { korotkoff.pcm.Error } {
     if !found { fail korotkoff.pcm.Error { why: if other.is_empty() { "there's no Vorbis, Opus or FLAC in it" } else { "it's $other, which isn't supported yet" } } }
     b
 }
+
+/// What an Ogg file starts with, for reading and changing its tags without unwrapping all of it.
+pub struct Start {
+    /// The packets before the sound.
+    pub packets: Vec<Vec<u8>> = [],
+    pub serial: u32 = 0,
+    /// Where the first page ends, where the pages with sound begin, and how many pages there are before that.
+    pub first: u64 = 0,
+    pub sound: u64 = 0,
+    pub pages: u32 = 0,
+    /// Whether the packets have these pages for themselves, so that others can take their place.
+    pub tidy: bool = true,
+}
+
+/// Whether these are all the packets that come before the sound.
+priv fn is_all(packets: Vec<Vec<u8>>) -> bool {
+    let n: u64 = packets.len()
+    if n == 0 { return false }
+    if is_vorbis(packets[0]) { return n == 3 }
+    if is_flac(packets[0]) { return n > 1 && !packets[n - 1].is_empty() && (packets[n - 1][0] & 128) != 0 }
+    n == 2
+}
+
+pub fn start(d: [u8]) -> Option<Start> {
+    let s: Start = Start {}
+    let open: Vec<u8> = []
+    let found: bool = false
+    loop (at: u64 = 0) {
+        let len: u64 = page_len(d, at)
+        if len == 0 { return .None }
+        let p: [u8] = d[at..at + len]
+        let segments: u64 = p[26].to_u64()
+        let id: u32 = std.bytes.load_u32_le(p, 14)
+        if !found && (p[5] & 2) != 0 && wanted(p[27 + segments..]) { found = true; s.serial = id; s.first = at + len }
+        if !found || id != s.serial { s.tidy = false; continue(at + len) }
+        s.pages += 1
+        let off: u64 = 27 + segments
+        for k in 0..segments {
+            let n: u64 = p[27 + k].to_u64()
+            open.push_bytes(p[off..off + n])
+            off += n
+            if n == 255 { continue }
+            s.packets.push(std.mem.take(mut open))
+            if s.pages == 1 && k + 1 < segments { s.tidy = false }
+            if is_all(s.packets) {
+                if k + 1 < segments { s.tidy = false }
+                s.sound = at + len
+                return .Some(s)
+            }
+        }
+        continue(at + len)
+    }
+}
+
+/// Puts other packets in the place of those before the sound, but for the first, and counts the pages anew.
+pub fn replace(d: [u8], s: Start, packets: [Vec<u8>]) -> Vec<u8> {
+    let out: Vec<u8> = d[..s.first].to_vec()
+    let seq: u32 = std.bytes.load_u32_le(d, s.first - page_back(d, s.first) + 18)
+    // The lengths of all segments, and whether each begins a packet or ends one.
+    let (sizes, ends, body): (Vec<u8>, Vec<bool>, Vec<u8>) = ([], [], [])
+    for p in packets {
+        for _ in 0..p.len() / 255 { sizes.push(255); ends.push(false) }
+        sizes.push((p.len() % 255).to_u8())
+        ends.push(true)
+        body.push_bytes(p)
+    }
+    let (at, k): (u64, u64) = (0, 0)
+    while k < sizes.len() {
+        let to: u64 = std.num.min(k + 255, sizes.len())
+        let size: u64 = 0
+        let done: bool = false
+        for i in k..to { size += sizes[i].to_u64(); done = done || ends[i] }
+        seq = seq.wrapping_add(1)
+        let page: Vec<u8> = std.bytes.of_str("OggS")
+        page.push(0)
+        page.push(if k > 0 && !ends[k - 1] { 1 } else { 0 })
+        page.push_u64_le(if done { 0 } else { std.u64.MAX })
+        page.push_u32_le(s.serial)
+        page.push_u32_le(seq)
+        page.push_u32_le(0)
+        page.push((to - k).to_u8())
+        page.push_bytes(sizes[k..to])
+        page.push_bytes(body[at..at + size])
+        seal(mut page)
+        out.push_bytes(page)
+        at += size
+        k = to
+    }
+    // The pages with sound stay as they are, but for their numbers.
+    let by: u32 = seq.wrapping_sub(std.bytes.load_u32_le(d, s.first - page_back(d, s.first) + 18)).wrapping_sub(s.pages - 1)
+    let over: bool = by == 0
+    let i: u64 = s.sound
+    while i < d.len() {
+        let len: u64 = if over { 0 } else { page_len(d, i) }
+        if over { out.push_bytes(d[i..]); break }
+        if len == 0 { out.push(d[i]); i += 1; continue }
+        let page: Vec<u8> = d[i..i + len].to_vec()
+        i += len
+        if std.bytes.load_u32_le(page, 14) == s.serial {
+            let was: u32 = std.bytes.load_u32_le(page, 18)
+            page.truncate(18)
+            page.push_u32_le(was.wrapping_add(by))
+            page.push_bytes(d[i - len + 22..i])
+            // What's joined to its end counts for itself.
+            over = (page[5] & 4) != 0
+            seal(mut page)
+        }
+        out.push_bytes(page)
+    }
+    out
+}
+
+/// The length of the first page, which ends at `end`.
+priv fn page_back(d: [u8], end: u64) -> u64 {
+    loop (at: u64 = 0) {
+        let len: u64 = page_len(d, at)
+        if len == 0 || at + len >= end { return end - at }
+        continue(at + len)
+    }
+}
+
+/// Writes a page's checksum.
+priv fn seal(mut page: Vec<u8>) {
+    let c: u32 = crc(page)
+    for k in 0..4u64 { page[22 + k] = (c >> (k * 8).to_u32() & 255).to_u8() }
+}

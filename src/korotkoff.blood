@@ -65,6 +65,36 @@ pub fn Song.next(mut s: Song, mut out: Vec<f32>) -> u64 {
     n
 }
 
+/// Whether the file has whole numbers that `next_exact` can give: FLAC, and WAV without floats.
+pub fn Song.is_exact(s: Song) -> bool { match s.d { .Flac { .. } => true, .Wav { d } => d.is_exact(), _ => false } }
+
+/// Like `next`, with the whole numbers that are in the file. They go from -2^(`info.bits` - 1) up to just below 2^(`info.bits` - 1).
+/// It can be mixed with `next`, and fails if there are none in this kind of file.
+pub fn Song.next_exact(mut s: Song, mut out: Vec<i32>) -> u64 fails { korotkoff.pcm.Error } {
+    if !s.is_exact() { fail korotkoff.pcm.Error { why: "${s.info.kind} like this has no whole numbers to give" } }
+    let n: u64 = 0
+    match move std.mem.replace(mut s.d, .Away) {
+        .Wav { d } => { n = d.next_exact(s.data, mut out); s.d = .Wav { d } },
+        .Flac { d } => { n = d.next_exact(s.data, mut out); s.d = .Flac { d } },
+        other => s.d = other,
+    }
+    n
+}
+
+/// Sums up the sound from now on, to see at the end whether it's what the file was made from. Only FLAC files say that.
+/// Call it before the first sound, or after a jump to 0. Answers false if there's no sum in the file, or if it's too late.
+pub fn Song.sum_up(mut s: Song) -> bool {
+    let can: bool = false
+    match move std.mem.replace(mut s.d, .Away) {
+        .Flac { d } => { can = d.sum_up(); s.d = .Flac { d } },
+        other => s.d = other,
+    }
+    can
+}
+
+/// Whether all sound was what the file was made from. That's only known once `next` has answered 0, after `sum_up`, and if there was no jump since.
+pub fn Song.sum_fits(s: Song) -> Option<bool> { match s.d { .Flac { d } => d.sum_fits(), _ => .None } }
+
 /// Moves to `frame`, or to the end if that's sooner.
 pub fn Song.seek(mut s: Song, frame: u64) {
     match move std.mem.replace(mut s.d, .Away) {

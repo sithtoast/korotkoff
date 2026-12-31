@@ -78,11 +78,34 @@ pub fn Decoder.feed(mut d: Decoder, p: [u8], mut out: Vec<f32>) -> u64 {
         }
         return n
     }
+    let from: [u64; 8] = sources(channels)
+    for i in 0..n { for c in 0..channels { out.push(d.work[from[c]][i].to_f32() * scale) } }
+    n
+}
+
+/// The same with the whole numbers that are in the file, `info.bits` wide.
+pub fn Decoder.feed_exact(mut d: Decoder, p: [u8], mut out: Vec<i32>) -> u64 {
+    if p.is_empty() { return 0 }
+    let channels: u64 = d.info.format.channels.to_u64()
+    let n: u64 = try { d.packet(p)? } catch {
+        Broken {} => {
+            d.bad += 1
+            for _ in 0..d.block * channels { out.push(0) }
+            return d.block
+        },
+    }
+    let from: [u64; 8] = sources(channels)
+    out.reserve(n * channels)
+    for i in 0..n { for c in 0..channels { out.push(d.work[from[c]][i]) } }
+    n
+}
+
+/// Which of the file's channels each one comes from.
+priv fn sources(channels: u64) -> [u64; 8] {
     let to: [u64; 8] = places(channels)
     let from: [u64; 8] = [0; 8]
     for c in 0..channels { from[to[c]] = c }
-    for i in 0..n { for c in 0..channels { out.push(d.work[from[c]][i].to_f32() * scale) } }
-    n
+    from
 }
 
 /// Decodes all that's in a packet into `work`. Answers how many frames each channel got.

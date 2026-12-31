@@ -1,26 +1,57 @@
-/// Makes a file of AAC out of a file of sound with one or two channels. It takes the same kinds as `decode`.
+/// Makes a file of AAC or FLAC out of a file of sound. It takes the same kinds as `decode`, and AAC only one or two channels.
+/// FLAC gets what the file says about its music, too.
 ///
 ///   encode IN OUT.aac [BITS A SECOND]
+///   encode IN OUT.flac
 namespace korotkoff.examples.encode
 
-fn run(from: str, to: str, bits: u32) needs { std.sys.Fs, std.sys.Stdio } fails { korotkoff.pcm.Error, std.sys.IoError } {
-    let s = korotkoff.open(std.sys.Fs.read(from)?)?
-    let (rate, channels) = (s.info.format.rate, s.info.format.channels)
-    let e = korotkoff.aac.encoder(rate, channels, bits)?
+fn aac(mut s: korotkoff.Song, bits: u32) -> std.bytes.Bytes fails { korotkoff.pcm.Error } {
+    let e = korotkoff.aac.encoder(s.info.format.rate, s.info.format.channels, bits)?
     let packets: Vec<std.bytes.Bytes> = []
     let sound: Vec<f32> = []
     while s.next(mut sound) > 0 { e.feed(sound, mut packets); sound.clear() }
     e.finish(mut packets)
     let out = std.bytes.Bytes.new()
     for p in packets { out.push_bytes(e.header(p.len())); out.push_bytes(p) }
+    out
+}
+
+fn flac(mut s: korotkoff.Song, tags: korotkoff.tags.Tags) -> std.bytes.Bytes fails { korotkoff.pcm.Error } {
+    let exact: bool = s.is_exact()
+    // Other kinds have no whole numbers. 24 bits are more than they were made from.
+    let bits: u32 = if exact { s.info.bits } else { 24 }
+    let e = korotkoff.flac.encoder(s.info.format.rate, s.info.format.channels, bits)?
+    let packets: Vec<std.bytes.Bytes> = []
+    let (sound, floats): (Vec<i32>, Vec<f32>) = ([], [])
+    loop {
+        sound.clear()
+        floats.clear()
+        if (if exact { s.next_exact(mut sound)? } else { s.next(mut floats) }) == 0 { break }
+        korotkoff.pcm.round(floats, bits, mut sound)
+        e.feed(sound, mut packets)
+    }
+    e.finish(mut packets)
+    let out = std.bytes.Bytes.from_vec(e.start(tags)?)
+    for p in packets { out.push_bytes(p) }
+    out
+}
+
+fn run(from: str, to: str, bits: u32) needs { std.sys.Fs, std.sys.Stdio } fails { korotkoff.pcm.Error, std.sys.IoError } {
+    let d: Vec<u8> = std.sys.Fs.read(from)?
+    let tags = korotkoff.tags.read(d)
+    let s = korotkoff.open(d)?
+    let _ = s.sum_up()
+    let out = if to.ends_with(".flac") { flac(mut s, tags)? } else { aac(mut s, bits)? }
     std.sys.Fs.write_atomic(to, out)?
-    std.sys.Stdio.write_out("$rate Hz, $channels channels, ${packets.len()} packets, ${out.len()} bytes\n")?
+    std.sys.Stdio.write_out("${s.info.format.rate} Hz, ${s.info.format.channels} channels, ${out.len()} bytes\n")?
+    // The new file gets a sum of its own, which would hide this.
+    if s.sum_fits() is .Some(false) { std.sys.Stdio.eprintln("its sound doesn't fit its sum (MD5): something in it is damaged or missing") }
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let args = std.os.args()
     let bits: u32 = if args.len() == 3 { std.num.min(std.num.parse_u64(args[2]) ?? 0, 1_000_000).to_u32() } else { 128000 }
-    if args.len() < 2 || args.len() > 3 || bits == 0 { std.sys.Stdio.eprintln("usage: encode IN OUT.aac [BITS A SECOND]"); return 2 }
+    if args.len() < 2 || args.len() > 3 || bits == 0 { std.sys.Stdio.eprintln("usage: encode IN OUT.aac [BITS A SECOND], or encode IN OUT.flac"); return 2 }
     try { run(args[0], args[1], bits)?; 0 } catch {
         korotkoff.pcm.Error { why } => { std.sys.Stdio.eprintln("it can't be encoded: $why"); 1 },
         std.sys.IoError { .. } => { std.sys.Stdio.eprintln("a file can't be read or written"); 1 },
